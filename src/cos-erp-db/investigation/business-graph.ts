@@ -126,7 +126,8 @@ export async function expandBusinessGraph(input: {
       if (metadataQueries >= MAX_METADATA_QUERIES || nodes.size >= MAX_NODES) { truncated = true; break; }
       const selected = [...new Set([...spec.keys, ...spec.fields].map(k => columns.get(k.toLowerCase())).filter((k): k is string => !!k))];
       const values = [...new Set(group.parents.map(p => p.value))];
-      const sql = `SELECT TOP (${MAX_ROWS + 1}) ${selected.map(ident).join(',')} FROM dbo.${ident(tableNames.get(group.table.toLowerCase())!)} WHERE ${ident(matchColumn)} IN (${values.map(literal).join(',')}) ORDER BY ${ident(matchColumn)},${selected.filter(c => c !== matchColumn).map(ident).join(',') || ident(matchColumn)}`;
+      const orderColumns = [matchColumn, ...selected.filter(c => c !== matchColumn)];
+      const sql = `SELECT TOP (${MAX_ROWS + 1}) ${selected.map(ident).join(',')} FROM dbo.${ident(tableNames.get(group.table.toLowerCase())!)} WHERE ${ident(matchColumn)} IN (${values.map(literal).join(',')}) ORDER BY ${orderColumns.map(ident).join(',')}`;
       metadataQueries++;
       const result = await query('graph metadata ' + group.table + '.' + group.column, sql);
       truncated ||= result.truncated || result.rows.length > MAX_ROWS;

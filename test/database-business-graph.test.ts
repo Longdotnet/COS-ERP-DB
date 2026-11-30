@@ -27,7 +27,10 @@ it('follows explicit metadata joins and two SQL hops without walking reverse con
     } else if (sql.includes('FROM dbo.[L00REPORT]')) rows = [report];
     else if (sql.includes('FROM dbo.[L00FormLayout]')) rows = [form];
     else if (sql.includes('FROM dbo.[L00LOOKUP]') && sql.includes("N'MA_NV'")) rows = [lookup];
-    else if (sql.includes('FROM dbo.[L00OBJECT]') && sql.includes("N'OBJ_REPORT'")) rows = [{ Object_ID: 'OBJ_REPORT' }];
+    else if (sql.includes('FROM dbo.[L00OBJECT]') && sql.includes("N'OBJ_REPORT'")) {
+      if (sql.includes(' IN (')) expect(sql).toMatch(/ORDER BY \[Object_ID\]$/);
+      rows = [{ Object_ID: 'OBJ_REPORT' }];
+    }
     else if (sql.includes('FROM sys.objects')) rows = [proc, ...(sql.includes("N'L81DMNV'") ? [{ ObjectId: 4, Schema: 'dbo', Name: 'L81DMNV', Type: 'USER_TABLE' }] : [])];
     else if (sql.includes('FROM sys.sql_expression_dependencies')) {
       if (sql.includes('d.referencing_id IN (2)')) {
