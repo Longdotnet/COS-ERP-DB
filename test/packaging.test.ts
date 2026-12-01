@@ -41,6 +41,23 @@ function yamlFile(relative: string): any {
 }
 
 describe('cross-platform packaging targets', () => {
+  it('retains main-process PDF.js and stages the exact native canvas target', () => {
+    const config = yamlFile('electron-builder.yml');
+    const lock = JSON.parse(readFileSync(path.join(root, 'package-lock.json'), 'utf8'));
+    expect(config.files).not.toContain('!node_modules/pdfjs-dist/**/*');
+    expect(config.files).not.toContain('!node_modules/@napi-rs/canvas/**/*');
+    expect(config.files).toContain('!node_modules/@napi-rs/canvas-*/**/*');
+    expect(config.asarUnpack).toContain('**/node_modules/@napi-rs/canvas-*/**');
+    for (const platform of SUPPORTED_PLATFORMS) {
+      for (const arch of SUPPORTED_ARCHES) {
+        const name = packagingTargets.canvasPackageFor(platform, arch);
+        const entry = lock.packages['node_modules/' + name];
+        expect(entry.os).toContain(platform);
+        expect(entry.cpu).toContain(arch);
+        expect(entry.version).toBe(lock.packages['node_modules/@napi-rs/canvas'].version);
+      }
+    }
+  });
   it('stages only the target Windows Pets FFI and probes the packaged binding', () => {
     const config = yamlFile('electron-builder.yml');
     expect(config.files).toContain('!node_modules/@koromix/koffi-*/**/*');

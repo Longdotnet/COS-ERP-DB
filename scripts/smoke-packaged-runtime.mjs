@@ -3,7 +3,7 @@ import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import { RIPGREP, TUNNEL_CLIENT } from './packaging-versions.mjs';
-import { normalizeArch, normalizePlatform, PLATFORM_INFO } from './packaging-targets.mjs';
+import { canvasPackageFor, normalizeArch, normalizePlatform, PLATFORM_INFO } from './packaging-targets.mjs';
 
 const repository = path.resolve(import.meta.dirname, '..');
 const releaseDir = path.join(repository, 'release');
@@ -51,12 +51,12 @@ const nativeDir = `${targetPlatform}-${targetArch}`;
 let resourcesDir;
 let appExecutable;
 if (targetPlatform === 'darwin') {
-  const appBundle = path.join(packageRoot, 'Chat On Steroids.app');
+  const appBundle = path.join(packageRoot, 'COS ERP DB.app');
   resourcesDir = path.join(appBundle, 'Contents', 'Resources');
-  appExecutable = path.join(appBundle, 'Contents', 'MacOS', 'Chat On Steroids');
+  appExecutable = path.join(appBundle, 'Contents', 'MacOS', 'COS ERP DB');
 } else {
   resourcesDir = path.join(packageRoot, 'resources');
-  appExecutable = path.join(packageRoot, targetPlatform === 'win32' ? 'Chat On Steroids.exe' : 'chat-on-steroids');
+  appExecutable = path.join(packageRoot, targetPlatform === 'win32' ? 'COS ERP DB.exe' : 'cos-erp-db');
 }
 
 function required(relative) {
@@ -160,6 +160,13 @@ for (const dependency of ['node-pty', 'tree-sitter', 'tree-sitter-bash']) {
   }
 }
 
+const canvasDir = path.join(resourcesDir, 'app.asar.unpacked', 'node_modules', '@napi-rs');
+const canvasBinaries = readdirSync(canvasDir).filter(name => name.startsWith('canvas-'));
+const expectedCanvas = canvasPackageFor(targetPlatform, targetArch).split('/')[1];
+if (canvasBinaries.length !== 1 || canvasBinaries[0] !== expectedCanvas) {
+  throw new Error('Missing or foreign PDF canvas native payload');
+}
+
 for (const forbidden of [
   'app.asar.unpacked/node_modules/node-pty/build/Release',
   'app.asar.unpacked/node_modules/node-pty/build/Debug',
@@ -200,6 +207,11 @@ const probe = String.raw`
   // when the real main process starts and server imports core/internal. Keep that class of broken
   // package inside the packaging gate rather than discovering it after installation.
   const appRequire = require('node:module').createRequire(base + '/app.asar/package.json');
+  const canvas = appRequire('@napi-rs/canvas').createCanvas(2, 2);
+  const pdfModule = appRequire.resolve('pdfjs-dist/legacy/build/pdf.mjs');
+  const pdfjs = await import(require('node:url').pathToFileURL(pdfModule).href);
+  if (typeof pdfjs.getDocument !== 'function') throw new Error('Packaged PDF.js is missing');
+  const pdfCanvas = canvas.toBuffer('image/png').length;
   let petFocus = null;
   if (process.platform === 'win32') {
     const koffi = appRequire('koffi');
@@ -232,7 +244,7 @@ const probe = String.raw`
     terminal.onData((data) => { output += data; });
     terminal.onExit(({ exitCode }) => { clearTimeout(timer); exitCode === 0 ? resolve() : reject(new Error('node-pty child exited ' + exitCode)); });
   });
-  process.stdout.write(JSON.stringify({ version: manifest.version, electron: process.versions.electron, mcp: true, sharp: sharp.versions.sharp, vips: sharp.versions.vips, png: png.length, pty: output.includes('packaged-pty'), tree: tree.rootNode.type, desktop, petFocus }) + '\n');
+  process.stdout.write(JSON.stringify({ version: manifest.version, electron: process.versions.electron, mcp: true, sharp: sharp.versions.sharp, vips: sharp.versions.vips, png: png.length, pdfCanvas, pty: output.includes('packaged-pty'), tree: tree.rootNode.type, desktop, petFocus }) + '\n');
   process.exit(0);
 })().catch((error) => process.stderr.write(String(error?.stack || error) + '\n', () => process.exit(1)));`;
 
@@ -247,7 +259,7 @@ if (result.stdout) process.stdout.write(result.stdout);
 if (result.stderr) process.stderr.write(result.stderr);
 if (result.status !== 0) process.exit(result.status ?? 1);
 const runtime = JSON.parse(result.stdout.trim().split(/\r?\n/).at(-1));
-if (runtime.version !== expectedVersion || runtime.electron !== expectedElectronVersion || runtime.mcp !== true || !runtime.sharp || !runtime.vips || runtime.png <= 0 || !runtime.pty || runtime.tree !== 'program' || (targetPlatform === 'darwin' && runtime.desktop !== true) || (targetPlatform === 'win32' && runtime.petFocus !== true)) {
+if (runtime.version !== expectedVersion || runtime.electron !== expectedElectronVersion || runtime.mcp !== true || !runtime.sharp || !runtime.vips || runtime.png <= 0 || !(runtime.pdfCanvas > 0) || !runtime.pty || runtime.tree !== 'program' || (targetPlatform === 'darwin' && runtime.desktop !== true) || (targetPlatform === 'win32' && runtime.petFocus !== true)) {
   throw new Error(`Packaged native runtime probe failed: ${JSON.stringify(runtime)}`);
 }
 process.stdout.write(`Packaged ${targetPlatform}-${targetArch} resources and native runtimes verified for ${expectedVersion}.\n`);

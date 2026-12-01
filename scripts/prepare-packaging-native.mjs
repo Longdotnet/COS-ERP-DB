@@ -14,7 +14,7 @@ import { existsSync } from 'node:fs';
 import { chmod, copyFile, cp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { nativePrebuildDir, parseTarget, sharpPackagesFor, tarExecutableForPlatform } from './packaging-targets.mjs';
+import { canvasPackageFor, nativePrebuildDir, parseTarget, sharpPackagesFor, tarExecutableForPlatform } from './packaging-targets.mjs';
 import { fetchWithRetry } from './fetch-retry.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -158,6 +158,7 @@ async function main() {
   const { platform, arch } = parseTarget();
   const lock = JSON.parse(await readFile(path.join(root, 'package-lock.json'), 'utf8'));
   const packages = sharpPackagesFor(platform, arch);
+  packages.push(canvasPackageFor(platform, arch));
   // Only Windows Pets loads the FFI binding. Never ship host/foreign Koffi binaries.
   if (platform === 'win32') packages.push(`@koromix/koffi-win32-${arch}`);
   for (const packageName of packages) {

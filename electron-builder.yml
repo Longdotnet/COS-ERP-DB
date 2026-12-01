@@ -15,10 +15,8 @@ files:
   - '!node_modules/@img/sharp-libvips-*/**/*'
   - '!node_modules/@koromix/koffi-*/**/*'
   - '!node_modules/koffi/build/**/*'
-  # PDF.js is bundled into the renderer (including its worker). Its optional @napi-rs/canvas
-  # dependency is a Node-only fallback and is neither imported nor needed by the Electron UI.
-  - '!node_modules/pdfjs-dist/**/*'
-  - '!node_modules/@napi-rs/canvas/**/*'
+  # ERP knowledge and native Excel preview import PDF.js in the main process.
+  # Ship the JS packages; stage only the canvas binary for the selected target.
   - '!node_modules/@napi-rs/canvas-*/**/*'
   # node-pty prefers build/Release over prebuilds. npm may leave a host-native build there,
   # which would silently override the target prebuild in a cross-arch package.
@@ -61,6 +59,7 @@ asarUnpack:
   - '**/node_modules/node-pty/**'
   - '**/node_modules/sharp/**'
   - '**/node_modules/@img/**'
+  - '**/node_modules/@napi-rs/canvas-*/**'
   - '**/node_modules/tree-sitter/**'
   - '**/node_modules/tree-sitter-bash/**'
 compression: maximum

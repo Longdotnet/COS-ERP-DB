@@ -76,6 +76,13 @@ export function nativePrebuildDir(platformValue, archValue) {
   return `${normalizePlatform(platformValue)}-${normalizeArch(archValue)}`;
 }
 
+export function canvasPackageFor(platformValue, archValue) {
+  const platform = normalizePlatform(platformValue);
+  const arch = normalizeArch(archValue);
+  const suffix = platform === 'win32' ? '-msvc' : platform === 'linux' ? '-gnu' : '';
+  return `@napi-rs/canvas-${platform}-${arch}${suffix}`;
+}
+
 /** Host archive tool name. Windows ships bsdtar as tar.exe; POSIX runners expose tar. */
 export function tarExecutableForPlatform(platformValue = process.platform) {
   return normalizePlatform(platformValue) === 'win32' ? 'tar.exe' : 'tar';

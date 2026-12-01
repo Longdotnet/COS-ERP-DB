@@ -41,6 +41,8 @@ for (const arch of arches) {
   run(node, ['scripts/fetch-tunnel-client.mjs', ...targetArgs]);
   run(node, ['scripts/fetch-ripgrep.mjs', ...targetArgs]);
   run(node, ['scripts/prepare-packaging-native.mjs', ...targetArgs]);
+  // The selected canvas binary may have been absent before target-native staging.
+  run(node, ['scripts/generate-third-party-notices.mjs']);
   run(node, ['scripts/prepare-macos-desktop-helper.mjs', ...targetArgs]);
 
   const builderArgs = [
