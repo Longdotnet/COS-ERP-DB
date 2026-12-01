@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import type { EngineeringImplementationContract } from './implementation-contract.js';
 import type {
   EngineeringAuthorizedReference,
   EngineeringImpactAssessment,
@@ -6,7 +7,8 @@ import type {
   EngineeringLearningRefInput,
   EngineeringProjectLineage,
   EngineeringTask,
-  EngineeringTaskInput
+  EngineeringTaskInput,
+  EngineeringWorkbookBinding
 } from './contracts.js';
 import { readKnowledgeScope } from '../knowledge/store.js';
 import { engineeringKnowledgeScope } from './lineage.js';
@@ -37,6 +39,7 @@ export function engineeringSolutionReviewBasisHash(task: Pick<
   | 'referenceAnalogueEvidence'
   | 'analogueAssessments'
   | 'authorizedReferences'
+  | 'workbookBindings'
   | 'requirementComparisons'
   | 'solutionFindings'
   | 'deliberationStatus'
@@ -61,6 +64,7 @@ export function engineeringSolutionReviewBasisHash(task: Pick<
     referenceAnalogueEvidence: task.referenceAnalogueEvidence,
     analogueAssessments: task.analogueAssessments,
     authorizedReferences: task.authorizedReferences,
+    ...(task.workbookBindings?.length ? { workbookBindings: task.workbookBindings } : {}),
     requirementComparisons: task.requirementComparisons,
     solutionFindings: task.solutionFindings,
     deliberationStatus: task.deliberationStatus,
@@ -107,6 +111,7 @@ export function engineeringDeliberationBasisHash(task: Pick<
   | 'referenceAnalogueEvidence'
   | 'analogueAssessments'
   | 'authorizedReferences'
+  | 'workbookBindings'
   | 'requirementComparisons'
   | 'solutionFindings'
   | 'deliberationStatus'
@@ -131,6 +136,7 @@ export function engineeringDeliberationBasisHash(task: Pick<
     referenceAnalogueEvidence: task.referenceAnalogueEvidence,
     analogueAssessments: task.analogueAssessments,
     authorizedReferences: task.authorizedReferences,
+    ...(task.workbookBindings?.length ? { workbookBindings: task.workbookBindings } : {}),
     requirementComparisons: task.requirementComparisons,
     solutionFindings: task.solutionFindings,
     deliberationStatus: task.deliberationStatus,
@@ -153,6 +159,9 @@ export async function putEngineeringTask(
   options: {
     prepared?: boolean;
     authorizedReferences?: EngineeringAuthorizedReference[];
+    workbookBindings?: EngineeringWorkbookBinding[];
+    implementationContractRequired?: boolean;
+    implementationContract?: EngineeringImplementationContract | null;
     solutionReviewRequired?: boolean;
     impactReviewRequired?: boolean;
     discoveredLearningRefs?: EngineeringLearningRefInput[];
@@ -213,6 +222,9 @@ export async function putEngineeringTask(
       key,
       goal,
       authorizedReferences: options.authorizedReferences ?? previous?.authorizedReferences ?? [],
+      workbookBindings: options.workbookBindings ?? previous?.workbookBindings ?? [],
+      implementationContractRequired: previous?.implementationContractRequired === true || options.implementationContractRequired === true,
+      implementationContract: options.implementationContract === undefined ? previous?.implementationContract ?? null : options.implementationContract,
       requirements: input.requirements === undefined ? previous?.requirements ?? [] : cleanList(input.requirements, 200),
       decisions: input.decisions === undefined ? previous?.decisions ?? [] : cleanList(input.decisions, 200),
       openQuestions: input.openQuestions === undefined ? previous?.openQuestions ?? [] : cleanList(input.openQuestions, 100),

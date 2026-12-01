@@ -2,6 +2,8 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
 import type { EngineeringProjectLineage, EngineeringScopeSnapshot } from './contracts.js';
+import { implementationContractSchema } from './implementation-contract.js';
+import { checklistReviewSchema } from './linkq-checklist.js';
 
 const STORE_VERSION = 1 as const;
 const MAX_TASKS = 5_000;
@@ -138,6 +140,15 @@ const taskSchema = z.object({
   impactReviewedAt: z.string().datetime().nullable().default(null),
   learningRefs: z.array(learningRefSchema).max(32).default([]),
   authorizedReferences: z.array(authorizedReferenceSchema).max(4).default([]),
+  workbookBindings: z.array(z.object({
+    virtualPath: z.string().min(1).max(4096),
+    sourceHash: z.string().regex(/^[a-f0-9]{64}$/),
+    visibleSheets: z.array(z.string().min(1).max(128)).max(512),
+    excludedCount: z.number().int().nonnegative().max(512),
+    provenance: z.literal('explicit_task_input')
+  }).strict()).max(4).default([]),
+  implementationContractRequired: z.boolean().default(false),
+  implementationContract: implementationContractSchema.nullable().default(null),
   requirements: z.array(z.string().min(1).max(2_000)).max(200),
   decisions: z.array(z.string().min(1).max(2_000)).max(200),
   openQuestions: z.array(z.string().min(1).max(2_000)).max(100),
@@ -259,7 +270,8 @@ const snapshotSchema = z.object({
   taskRevisions: z.array(taskSchema).max(MAX_TASK_REVISIONS),
   conventions: z.array(conventionSchema).max(MAX_CONVENTIONS),
   conventionRevisions: z.array(conventionSchema).max(MAX_CONVENTION_REVISIONS),
-  verifications: z.array(verificationSchema).max(MAX_VERIFICATIONS).default([])
+  verifications: z.array(verificationSchema).max(MAX_VERIFICATIONS).default([]),
+  linkqChecklistReviews: z.array(checklistReviewSchema).max(MAX_TASKS).default([])
 }).strict();
 
 function assertInitialized(): string {
@@ -305,7 +317,8 @@ export async function readEngineeringScope(lineage: EngineeringProjectLineage): 
       taskRevisions: [],
       conventions: [],
       conventionRevisions: [],
-      verifications: []
+      verifications: [],
+      linkqChecklistReviews: []
     };
   }
   if (!sameBinding(snapshot.lineage, parsedLineage)) throw new Error('ENGINEERING_LINEAGE_MISMATCH: persisted lineage belongs to another project');

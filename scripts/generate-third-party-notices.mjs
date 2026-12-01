@@ -60,6 +60,10 @@ for (const [relative, entry] of Object.entries(lock.packages).sort(([a], [b]) =>
     files.push(path.join(root, 'node_modules/koffi/LICENSE.txt'));
   }
   if (manifest.name === 'flora-colossus' && !files.length) files.push(path.join(root, 'docs/licenses/flora-colossus-LICENSE'));
+  if (manifest.name === 'saxes' && !files.length) {
+    if (manifest.version !== '6.0.0' || manifest.license !== 'ISC') throw new Error('Review the saxes license supplement for this release.');
+    files.push(path.join(root, 'docs/licenses/saxes-6.0.0-LICENSE'));
+  }
   if (manifest.name.startsWith('@napi-rs/canvas-') && !files.length) {
     // Platform binary packages are published from the @napi-rs/canvas repository but omit the
     // repository's MIT LICENSE from the npm tarball. Preserve the upstream license explicitly.

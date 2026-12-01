@@ -11,6 +11,7 @@ import { currentWorkspace } from '../../main/workspace.js';
 import { lookupWorkerWorkspace, validateWorkerWorkspaceLease } from '../../main/worktrees/index.js';
 import type { EngineeringProjectLineage } from './contracts.js';
 import { canonicalEngineeringProfileId, detectRegisteredEngineeringProfile } from './profiles/index.js';
+import { detectMappedLinkqWorkspace } from './profiles/linkq.js';
 
 export interface EngineeringLineageOptions {
   profile?: string;
@@ -151,8 +152,11 @@ export async function resolveEngineeringProjectIdentity(
 ): Promise<{ profile: string; runtimeFamily: string | null }> {
   const defaults = await readEngineeringProjectDefaults(workspaceReal);
   const declaredProfile = optional(options.profile, 80) ?? defaults.profile;
-  const detectedProfile = declaredProfile ? null : await detectRegisteredEngineeringProfile(workspaceReal);
-  const profile = canonicalEngineeringProfileId(declaredProfile ?? detectedProfile ?? 'generic');
+  const mappedLinkq = await detectMappedLinkqWorkspace(workspaceReal);
+  const detectedProfile = declaredProfile || mappedLinkq ? null : await detectRegisteredEngineeringProfile(workspaceReal);
+  // A caller's generic profile override must not disable mandatory mapped-project policy.
+  const profile = mappedLinkq
+    ? 'linkq' : canonicalEngineeringProfileId(declaredProfile ?? detectedProfile ?? 'generic');
   const runtimeFamily = optional(options.runtimeFamily, 120)
     ?? defaults.runtimeFamily
     ?? await detectEngineeringRuntimeFamily(workspaceReal);

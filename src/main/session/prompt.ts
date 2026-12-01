@@ -10,6 +10,8 @@ import { MAX_CHATGPT_MESSAGE_CHARS, prependUserPrompt } from '../../shared/user-
 import { selectedSkillInstructions, type SelectedSkill } from './skill-prompt.js';
 import { listSkillLibrary } from '../skill-library.js';
 import type { RoutedSkillSelection } from '../../shared/skill-routing.js';
+import { detectMappedLinkqWorkspace } from '../../cos-erp-db/engineering/profiles/linkq.js';
+import { LINKQ_TASK_POLICY } from '../../cos-erp-db/engineering/profiles/linkq-policy.js';
 
 type PromptScope = { sessionId?: string | null; projectId?: string | null; autoSkills?: readonly RoutedSkillSelection[];
   /** Verified broker-owned worker checkout; the selected project is only the source of instructions. */
@@ -28,6 +30,10 @@ const cutNotice = '\n\n[Cut off because of the message limit. Read AGENTS.md you
 
 const promptFolder = (scope: PromptScope) => scope.sessionId ? getSessionProject(scope.sessionId)
   : scope.projectId ? projectWorkspace(scope.projectId) : Promise.resolve(null);
+async function mappedPolicy(folder: Awaited<ReturnType<typeof promptFolder>>): Promise<string> {
+  if (!folder || !effectiveCapabilities(getConfig()).read || serverRootOf(folder.virtual)) return '';
+  return await detectMappedLinkqWorkspace(folder.real) ? LINKQ_TASK_POLICY : '';
+}
 /** The related folders of this chat's project (#1689), read when the message is prepared, so never stale. */
 const scopeProject = async (scope: PromptScope): Promise<string | null> =>
   (scope.sessionId ? (await getSession(scope.sessionId))?.projectId : scope.projectId) ?? null;
@@ -151,7 +157,7 @@ export async function prepareSessionPrompt(text: string, scope: PromptScope = {}
   // admission, so those Skills come from that catalog: only the selected body is read below. Every
   // other Skill the chat can use is still listed, exactly as without routing.
   const library = await listSkillLibrary(scope.autoSkills !== undefined ? { ...skillScope, managedFromCatalog: true } : skillScope);
-  const core = await currentCoreInstructions(library);
+  const core = [await currentCoreInstructions(library), await mappedPolicy(folder)].filter(Boolean).join('\n\n');
   const skills = await selectedSkillInstructions(authored, skillScope, library, scope.autoSkills);
   fitSessionPrompt(text, core, null, budget, [], scope.workingDirectory); // Only Core/task overflow is mandatory.
   const found = await projectInstructions(scope);
@@ -170,7 +176,8 @@ export async function prepareSessionPrompt(text: string, scope: PromptScope = {}
 export async function prepareSkillFollowup(text: string, authored: string, budget = limits, scope: PromptScope = {}, projectNote = false): Promise<string> {
   const folder = await promptFolder(scope);
   const skills = await selectedSkillInstructions(authored, { projectPath: localProjectPath(folder) }, undefined, scope.autoSkills);
+  const policy = await mappedPolicy(folder);
   const note = projectNote && folder ? { directory: folder.virtual, text: '', truncated: false, related: await relatedFolders(scope), relatedNote: true } : null;
   if ((await promptFolder(scope))?.real !== folder?.real) throw new Error('The selected project changed during Skill preparation');
-  return skills.length || note ? fitSessionPrompt(text, '', note, budget, skills) : text;
+  return skills.length || note || policy ? fitSessionPrompt(text, policy, note, budget, skills) : text;
 }

@@ -4,8 +4,8 @@ import path from 'node:path';
 import { defaultConfig, initConfigPath, saveConfig } from '../src/main/config.js';
 import { initDurableStore, resetDurableForTests } from '../src/main/durable.js';
 import { addProject, assignSessionProject } from '../src/main/projects.js';
-import { createSession, initSessionStore, rebindSession, resetSessionStoreForTests } from '../src/main/session/store.js';
-import { fitSessionPrompt, prepareSessionPrompt } from '../src/main/session/prompt.js';
+import { createSession, initSessionStore, moveSessionProject, rebindSession, resetSessionStoreForTests } from '../src/main/session/store.js';
+import { fitSessionPrompt, prepareSessionPrompt, prepareSkillFollowup } from '../src/main/session/prompt.js';
 import { MAX_CHATGPT_MESSAGE_CHARS, prependUserPrompt, userPromptText } from '../src/shared/user-prompt.js';
 import { makeTempDir, removeTempDir } from './helpers.js';
 
@@ -152,6 +152,30 @@ it('uses durable session ownership through resume and worker inheritance, never 
   expect(await prepareSessionPrompt('Worker', { sessionId: worker.id })).toContain('PROJECT_ONE_ONLY');
   const unfiled = await createSession({ title: 'Unfiled' });
   expect(await prepareSessionPrompt('Ordinary chat', { sessionId: unfiled.id, projectId: two.id })).not.toContain('PROJECT_TWO_ONLY');
+});
+
+it('applies mandatory LinkQ policy without skill selection only to mapped LinkQ projects, including followups', async () => {
+  const mapped = path.join(directory, 'Source-Control-Mapping', 'Cus2013', 'ThaiViet-Cus');
+  const side = path.join(directory, 'Draft');
+  const decoy = path.join(directory, 'Source-Control-Mapping-copy', 'ThaiViet-Cus');
+  for (const folder of [mapped, side, decoy]) {
+    const module = path.join(folder, 'LinkQ.Modules.Machine');
+    await fs.mkdir(module, { recursive: true });
+    await fs.writeFile(path.join(module, 'LinkQ.Modules.Machine.csproj'), '<Project><PropertyGroup><TargetFrameworkVersion>v4.8</TargetFrameworkVersion></PropertyGroup></Project>');
+  }
+  const project = await addProject(mapped);
+  const other = await addProject(side);
+  const similar = await addProject(decoy);
+  const session = await createSession({ title: 'LinkQ', conversationId: 'mapped-task' });
+  await assignSessionProject(session.id, project.id);
+  const opening = await prepareSessionPrompt('Add a field', { sessionId: session.id });
+  expect(opening).toContain('LinkQ ERP engineering policy v1');
+  expect(opening).toContain('Exclude Hidden/VeryHidden content');
+  expect(userPromptText(opening)).toBe('Add a field');
+  expect(await prepareSkillFollowup('Continue', 'Continue', undefined, { sessionId: session.id })).toContain('LinkQ ERP engineering policy v1');
+  await moveSessionProject(session.id, other.id);
+  expect(await prepareSkillFollowup('Continue', 'Continue', undefined, { sessionId: session.id }, true)).not.toContain('LinkQ ERP engineering policy v1');
+  expect(await prepareSessionPrompt('Side project', { projectId: similar.id })).not.toContain('LinkQ ERP engineering policy v1');
 });
 
 it('uses the allocated worker checkout as the only working directory while retaining source project AGENTS.md', async () => {

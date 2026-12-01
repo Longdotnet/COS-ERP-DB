@@ -1,3 +1,6 @@
+import type { EngineeringImplementationContract } from './implementation-contract.js';
+import type { LinkqChecklistReview, LinkqChecklistResult } from './linkq-checklist.js';
+
 export type EngineeringConventionClassification =
   | 'convention'
   | 'business_rule'
@@ -103,6 +106,15 @@ export interface EngineeringAuthorizedReference {
   scope: string[];
   reason: string;
   provenance: EngineeringReferenceProvenance;
+}
+
+/** Explicit task input, not a cross-customer Knowledge or implementation reference. */
+export interface EngineeringWorkbookBinding {
+  virtualPath: string;
+  sourceHash: string;
+  visibleSheets: string[];
+  excludedCount: number;
+  provenance: 'explicit_task_input';
 }
 
 export interface EngineeringRequirementComparison {
@@ -255,6 +267,10 @@ export interface EngineeringTask extends Omit<Required<EngineeringTaskInput>, 'e
   solutionReviewedAt: string | null;
   /** Server-owned explicit cross-project bindings resolved during prepare. */
   authorizedReferences: EngineeringAuthorizedReference[];
+  /** Server-captured during prepare; task_put cannot replace this evidence. */
+  workbookBindings: EngineeringWorkbookBinding[];
+  implementationContractRequired: boolean;
+  implementationContract: EngineeringImplementationContract | null;
   /** Server-owned hash of the exact reasoning basis last classified/decided by the deliberation gate. */
   deliberationBasisHash: string | null;
   deliberatedAt: string | null;
@@ -370,6 +386,7 @@ export interface EngineeringScopeSnapshot {
   conventions: EngineeringConvention[];
   conventionRevisions: EngineeringConvention[];
   verifications: EngineeringVerificationRecord[];
+  linkqChecklistReviews?: LinkqChecklistReview[];
 }
 
 export interface EngineeringConventionSearchHit {
@@ -410,6 +427,7 @@ export interface EngineeringQualityGateResult {
   status: EngineeringQualityGateStatus;
   blockers: string[];
   attention: string[];
+  linkqChecklist?: LinkqChecklistResult;
   assurance: {
     evidenceFreshnessVerified: boolean;
     referenceBindingsVerified: boolean;

@@ -12,6 +12,20 @@ const IMPLEMENTATION_EXTENSIONS = new Set([
   '.csproj', '.fsproj', '.vbproj', '.props', '.targets'
 ]);
 
+// A WinForms designer/resource and the editor/view for the same feature are
+// supporting evidence, not three independent implementations.
+export function linkqAnalogueKey(filename: string): string {
+  return filename.replace(/\\/g, '/').toLowerCase()
+    .replace(/(_edit)?(\.designer|\.generated|\.g(?:\.i)?)?\.cs$/, '.cs');
+}
+
+export function isLinkqGeneratedAnalogue(filename: string): boolean {
+  return /(?:\.designer|\.generated|\.g(?:\.i)?)\.cs$/i.test(filename)
+    || /(?:^|[\\/])(?:assemblyinfo|globalusings)\.cs$/i.test(filename);
+}
+
+type AnalogueSelection = { excludePaths?: readonly string[]; scopePath?: string };
+
 function implementationKey(candidate: { evidenceId: string; locator: unknown }): string {
   const locator = candidate.locator as { path?: unknown } | null;
   const path = typeof locator?.path === 'string' ? locator.path.trim() : '';
@@ -30,7 +44,8 @@ export async function discoverEngineeringAnalogues(
   resolved: ResolvedEngineeringLineage,
   queryInput: string,
   roots: readonly Root[],
-  limit = 7
+  limit = 7,
+  selection: AnalogueSelection = {}
 ): Promise<EngineeringConventionDiscoveryResult> {
   return discoverEngineeringAnaloguesInScope(
     resolved,
@@ -39,7 +54,8 @@ export async function discoverEngineeringAnalogues(
     queryInput,
     roots,
     limit,
-    'older project binding'
+    'older project binding',
+    selection
   );
 }
 
@@ -50,7 +66,8 @@ export async function discoverEngineeringAnaloguesInScope(
   queryInput: string,
   roots: readonly Root[],
   limit = 7,
-  staleBindingLabel = 'older project binding'
+  staleBindingLabel = 'older project binding',
+  selection: AnalogueSelection = {}
 ): Promise<EngineeringConventionDiscoveryResult> {
   const query = queryInput.trim();
   if (!query || query.length > 1000) throw new Error('Engineering discovery query must contain 1 to 1000 characters.');
@@ -65,11 +82,26 @@ export async function discoverEngineeringAnaloguesInScope(
   // bounded wider window, then keep only the best-scoring hit from each source file. Verify
   // those file-level candidates before selection as a project may be rebound through a new
   // virtual root while older evidence remains in the same durable Engineering scope.
-  const searched = await searchKnowledge({ scope, query, kinds: ['source'], limit: MAX_SEARCH_HITS });
+  const linkq = resolved.lineage.profile === 'linkq';
+  const normalize = (value: string) => value.replace(/\\/g, '/').toLowerCase();
+  const excluded = new Set((selection.excludePaths ?? []).map(linkqAnalogueKey));
+  const scoped = selection.scopePath ? normalize(selection.scopePath).replace(/\/$/, '') + '/' : null;
+  const candidateFilter = (hit: { locator: unknown }) => {
+    if (!isImplementationCandidate(hit)) return false;
+    const filename = (hit.locator as { path: string }).path;
+    if (scoped && !normalize(filename).startsWith(scoped)) return false;
+    if (excluded.has(linkqAnalogueKey(filename))) return false;
+    if (linkq && (isLinkqGeneratedAnalogue(filename)
+      || (excluded.size > 0 && /(?:^|[\\/])frm(?:Edit|View|ListEdit|ListView|ListViewMulti)\.cs$/i.test(filename)))) return false;
+    return true;
+  };
+  const candidateKey = (hit: { evidenceId: string; locator: unknown }) =>
+    linkq ? linkqAnalogueKey(implementationKey(hit)) : implementationKey(hit);
+  const searched = await searchKnowledge({ scope, query, kinds: ['source'], limit: MAX_SEARCH_HITS, candidateFilter });
   const byImplementation = new Map<string, (typeof searched.hits)[number]>();
   for (const hit of searched.hits) {
     if (!isImplementationCandidate(hit)) continue;
-    const key = implementationKey(hit);
+    const key = candidateKey(hit);
     if (!byImplementation.has(key)) byImplementation.set(key, hit);
   }
   const implementationCandidates = [...byImplementation.values()];
@@ -88,7 +120,7 @@ export async function discoverEngineeringAnaloguesInScope(
   const seenSourceHashes = new Set<string>();
   for (const hit of implementationCandidates) {
     if (!currentEvidenceIds.has(hit.evidenceId)) continue;
-    const key = implementationKey(hit);
+    const key = candidateKey(hit);
     if (!distinct.has(key) && !seenSourceHashes.has(hit.sourceHash)) {
       distinct.set(key, hit);
       seenSourceHashes.add(hit.sourceHash);

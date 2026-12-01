@@ -93,7 +93,13 @@ async function indexSourceFile(input: {
   const reused = reusableEvidence(input.previousEvidence, stat);
   if (reused) return { evidence: reused, bytes: stat.size, readBytes: 0, hashed: false, reused: true };
   const buffer = await fs.readFile(input.realPath);
-  const text = buffer.toString('utf8');
+  // Legacy LinkQ .NET Framework forms may be saved as BOM-marked UTF-16.
+  // Decode for indexing only; provenance always hashes the original bytes.
+  const text = buffer[0] === 0xff && buffer[1] === 0xfe
+    ? new TextDecoder('utf-16le').decode(buffer)
+    : buffer[0] === 0xfe && buffer[1] === 0xff
+      ? new TextDecoder('utf-16be').decode(buffer)
+      : buffer.toString('utf8');
   if (text.includes('\u0000')) return { evidence: [], bytes: stat.size, readBytes: buffer.length, hashed: false, reused: false, limitation: `${input.virtualPath}: binary content skipped.` };
   const sourceHash = knowledgeSha256(buffer);
   const evidence = chunkKnowledgeText(text).map(chunk => createKnowledgeEvidence({
@@ -125,7 +131,10 @@ async function indexDocumentFile(input: {
   previousEvidence: readonly KnowledgeEvidence[];
 }): Promise<{ evidence: KnowledgeEvidence[]; bytes: number; readBytes: number; hashed: boolean; reused: boolean; limitations: string[] }> {
   const stat = await fs.stat(input.realPath);
-  const reused = reusableEvidence(input.previousEvidence, stat);
+  // A pre-visible-workbook index could contain hidden-sheet text. Never reuse that old extraction.
+  const isWorkbook = path.extname(input.realPath).toLowerCase() === '.xlsx';
+  const currentWorkbookIndex = input.previousEvidence.some(item => item.locator.part === 'workbook:visible:v1');
+  const reused = isWorkbook && !currentWorkbookIndex ? null : reusableEvidence(input.previousEvidence, stat);
   if (reused) {
     return {
       evidence: reused,
@@ -201,7 +210,11 @@ export async function indexKnowledgePath(
   } else if (stat.isDirectory()) {
     const walked = await walkFiles(resolved.real, resolved.virtual, {
       maxEntries: MAX_SOURCE_FILES,
-      exclude: KNOWLEDGE_SOURCE_EXCLUDES
+      // Restored NuGet packages in legacy TFVC trees are dependencies, not customer
+      // implementation analogues. Do not exclude generic monorepo packages folders.
+      exclude: kind === 'source' && /(?:^|[\\/])Source-Control-Mapping(?:[\\/]|$)/i.test(resolved.real)
+        ? [...KNOWLEDGE_SOURCE_EXCLUDES, 'packages']
+        : KNOWLEDGE_SOURCE_EXCLUDES
     });
     files = walked.files.filter(file => isEligible(kind, file));
     walkTruncated = walked.truncated;

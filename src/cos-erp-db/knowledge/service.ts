@@ -236,6 +236,8 @@ export async function searchKnowledge(input: {
   query: string;
   kinds?: KnowledgeEvidenceKind[];
   limit?: number;
+  /** Internal engineering discovery filter, applied before the bounded ranking window. */
+  candidateFilter?: (evidence: KnowledgeEvidence) => boolean;
 }): Promise<KnowledgeSearchResult> {
   const started = performance.now();
   const scope = normalizeScope(input.scope);
@@ -251,6 +253,7 @@ export async function searchKnowledge(input: {
   const matches: Array<{ entry: PreparedSearchEntry; score: number }> = [];
   for (const entry of preparedEntries(scope, snapshot.generation, snapshot.evidence)) {
     if (allowed && !allowed.has(entry.evidence.kind)) continue;
+    if (input.candidateFilter && !input.candidateFilter(entry.evidence)) continue;
     const score = scoreEntry(entry, phrase, queryTokens);
     if (score > 0) matches.push({ entry, score });
   }

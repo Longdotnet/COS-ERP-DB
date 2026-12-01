@@ -195,6 +195,15 @@ it('does not infer the LINKQ profile from shared LinkQ.Modules project names ins
   await expect(resolveEngineeringProjectIdentity(thaiviet)).resolves.toEqual({ profile: 'generic', runtimeFamily: 'net45' });
 });
 
+it('recognizes a customer solution inside the mapped tree using LinkQ module evidence', async () => {
+  const root = path.join(thaiviet, 'Source-Control-Mapping', 'Cus2013', 'ThaiViet-Cus');
+  const module = path.join(root, 'LinkQ.Modules.Machine');
+  await fs.mkdir(module, { recursive: true });
+  await fs.writeFile(path.join(root, 'ThaiViet.sln'), 'Microsoft Visual Studio Solution File');
+  await fs.writeFile(path.join(module, 'LinkQ.Modules.Machine.csproj'), '<Project><PropertyGroup><TargetFrameworkVersion>v4.8</TargetFrameworkVersion></PropertyGroup></Project>');
+  await expect(resolveEngineeringProjectIdentity(root)).resolves.toEqual({ profile: 'linkq', runtimeFamily: 'net48' });
+});
+
 it('recognizes LINKQ solutionx roots without adding ThaiViet-specific logic', async () => {
   await fs.writeFile(path.join(linkq, 'LinkQ8.0.slnx'), '<Solution />', 'utf8');
   await fs.writeFile(path.join(linkq, 'Directory.Build.props'), '<Project><PropertyGroup><TargetFramework>net10.0-windows</TargetFramework></PropertyGroup></Project>', 'utf8');

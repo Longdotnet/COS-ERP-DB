@@ -18,6 +18,11 @@ import {
 } from './reference-service.js';
 import { putEngineeringTask } from './task-service.js';
 import { measureEngineeringPhase } from './performance.js';
+import { extractVisibleWorkbook, readWorkbookFile } from '../knowledge/xlsx-workbook.js';
+import type { EngineeringWorkbookBinding } from './contracts.js';
+import { detectMappedLinkqWorkspace } from './profiles/linkq.js';
+import { implementationContractRequestSchema } from './implementation-contract.js';
+import { LINKQ_CRITERIA, checklistRequestSchema } from './linkq-checklist.js';
 
 const authorizedReferenceRequestSchema = z.object({
   path: z.string().trim().min(1).max(4096),
@@ -31,8 +36,13 @@ export const engineeringPrepareInputSchema = z.object({
   goal: z.string().trim().min(1).max(12_000),
   requirements: z.array(z.string().trim().min(1).max(2_000)).max(200).default([]),
   attachmentPaths: z.array(z.string().trim().min(1).max(4096)).max(16).default([]),
+  // Exact user-supplied workbook files may live outside the project (e.g. Downloads).
+  // Keep these task-bound rather than importing foreign files into project Knowledge.
+  workbookPaths: z.array(z.string().trim().min(1).max(4096)).max(4).optional(),
   authorizedReferences: z.array(authorizedReferenceRequestSchema).max(4).default([]),
   analogueQuery: z.string().trim().min(1).max(1000).optional(),
+  analogueTargetPaths: z.array(z.string().trim().min(1).max(4096)).max(16).default([]),
+  analogueScope: z.string().trim().min(1).max(4096).optional(),
   analogueLimit: z.number().int().min(3).max(7).default(7),
   contextLimit: z.number().int().min(1).max(20).default(8),
   expectedRevision: z.number().int().positive().optional()
@@ -121,9 +131,19 @@ export async function prepareEngineeringTask(
   roots: readonly Root[]
 ) {
   const input = engineeringPrepareInputSchema.parse(rawInput);
+  const implementationContractRequired = resolved.lineage.profile === 'linkq' && await detectMappedLinkqWorkspace(resolved.workspace.real);
   const scope = engineeringKnowledgeScope(resolved.lineage);
   const query = queryFor(input);
   const limitations: string[] = [];
+  const analogueTargetPaths = await projectLocalAttachmentPaths(resolved, input.analogueTargetPaths, roots);
+  let analogueScope: string | undefined;
+  if (input.analogueScope) {
+    const directory = await resolvePath(roots, input.analogueScope);
+    if (!isContained(resolved.workspace.real, directory.real) || !(await fs.stat(directory.real)).isDirectory()) {
+      throw new Error('Analogue scope must be a directory inside the current project.');
+    }
+    analogueScope = directory.virtual;
+  }
   const authorizedReferences = await resolveEngineeringAuthorizedReferences(
     resolved,
     input.authorizedReferences,
@@ -133,6 +153,37 @@ export async function prepareEngineeringTask(
   const documentPaths = attachmentPaths.filter(supportedDocument);
   const skippedAttachments = attachmentPaths.filter(item => !supportedDocument(item));
   const attachmentQuestions: string[] = [];
+  const workbookBindings: EngineeringWorkbookBinding[] = [];
+  const workbookContexts: Array<{
+    path: string; sourceHash: string; excludedCount: number;
+    sheets: Array<{ name: string; meaningfulCells: number; visualCount: number; limitations: string[] }>;
+  }> = [];
+  const boundPaths = new Set<string>();
+  for (const requested of input.workbookPaths ?? []) {
+    const file = await resolvePath(roots, requested);
+    if (!file.real.toLowerCase().endsWith('.xlsx')) throw new Error('ENGINEERING_WORKBOOK_TYPE: expected an explicit XLSX file.');
+    const identity = process.platform === 'win32' ? file.real.toLowerCase() : file.real;
+    if (boundPaths.has(identity)) continue;
+    boundPaths.add(identity);
+    const workbook = await measureEngineeringPhase('prepare.workbook_visible', async () =>
+      extractVisibleWorkbook(await readWorkbookFile(file.real)));
+    workbookBindings.push({
+      virtualPath: file.virtual,
+      sourceHash: workbook.inventory.sourceHash,
+      visibleSheets: workbook.inventory.visible.map(sheet => sheet.name),
+      excludedCount: workbook.inventory.excludedCount,
+      provenance: 'explicit_task_input'
+    });
+    workbookContexts.push({
+      path: file.virtual, sourceHash: workbook.inventory.sourceHash, excludedCount: workbook.inventory.excludedCount,
+      sheets: workbook.sheets.map(sheet => ({
+        name: sheet.name, meaningfulCells: sheet.meaningfulCells, visualCount: sheet.visuals.length,
+        limitations: sheet.limitations.slice(0, 5)
+      }))
+    });
+    attachmentQuestions.push('Review every visible sheet in ' + file.virtual +
+      ' using workbook_inspect with the task binding, and record relevant visual requirements and cross-sheet dependencies before implementing. Extraction does not prove review.');
+  }
   if (skippedAttachments.length) {
     limitations.push(
       `Non-document attachments were not indexed (${skippedAttachments.join(', ')}). ` +
@@ -156,7 +207,9 @@ export async function prepareEngineeringTask(
 
   const [analogues, referenceAnalogues] = await Promise.all([
     measureEngineeringPhase('prepare.current_discovery', () =>
-      discoverEngineeringAnalogues(resolved, query, roots, input.analogueLimit)),
+      discoverEngineeringAnalogues(resolved, query, roots, input.analogueLimit, {
+        excludePaths: analogueTargetPaths, scopePath: analogueScope
+      })),
     Promise.all(authorizedReferences.map(async reference => ({
       reference,
       discovery: await measureEngineeringPhase('prepare.reference_discovery', () => discoverEngineeringAnaloguesInScope(
@@ -260,6 +313,8 @@ export async function prepareEngineeringTask(
   }, {
     prepared: true,
     authorizedReferences,
+    workbookBindings: input.workbookPaths === undefined ? undefined : workbookBindings,
+    implementationContractRequired,
     solutionReviewRequired: input.requirements.length > 0,
     impactReviewRequired: true,
     discoveredLearningRefs
@@ -272,6 +327,19 @@ export async function prepareEngineeringTask(
     requirementPolicy: {
       durablePromotion: false,
       statement: 'New screenshots/documents/text remain task requirements/context until explicitly reviewed and accepted as a business-process record or Engineering convention.'
+    },
+    workbookContexts,
+    implementationContractPolicy: {
+      required: implementationContractRequired,
+      statement: 'For mapped LinkQ tasks, complete solution review/deliberation, then contract_put with current task revision and exact implementation plan; run contract_check before edits. The existing gate checks scope and baseline after implementation. The plan does not authorize database writes.',
+      ...(implementationContractRequired ? { requestSchema: z.toJSONSchema(implementationContractRequestSchema) } : {})
+    },
+    ...(implementationContractRequired ? { qualityChecklistPolicy: {
+      required: true, criteria: LINKQ_CRITERIA, requestSchema: z.toJSONSchema(checklistRequestSchema),
+      statement: 'After implementation/impact/validation, submit checklist_put with current revision, criterion-specific evidence anchors and review notes. Missing, failed, blocked or stale criteria prevent gate pass. Core derives N/A; reviewed is agent review, not machine or human verification.'
+    } } : {}),
+    workbookPolicy: {
+      statement: 'Explicit workbookPaths are task-bound even outside the project. Read all visible sheets with workbook_inspect using taskKey/path/sourceHash; inspect every relevant picture and render overlay shapes. Do not treat extraction or image delivery as semantic review. External workbook content is not indexed into shared project Knowledge.'
     },
     classificationPolicy: {
       categories: ['convention', 'business_rule', 'legacy_debt', 'engineering_improvement'] as const,

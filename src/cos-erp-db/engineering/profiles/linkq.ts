@@ -43,8 +43,40 @@ const LINKQ_DETECT_MAX_ENTRIES = 400;
 const LINKQ_DETECT_MAX_DEPTH = 3;
 const LINKQ_DETECT_IGNORES = new Set(['.git', '.vs', 'bin', 'obj', 'node_modules', 'packages', 'dist', 'out']);
 
+/** Exact path segment, not a substring or an authored task path. */
+export function isMappedLinkqPath(workspaceReal: string): boolean {
+  const segments = path.resolve(workspaceReal).split(path.sep).filter(Boolean);
+  const index = segments.findIndex(segment => segment.toLowerCase() === 'source-control-mapping');
+  return index >= 0 && index < segments.length - 1;
+}
+
+/** Customer solutions can have arbitrary names. Only accept module evidence inside the mapped tree. */
+export async function detectMappedLinkqWorkspace(workspaceReal: string): Promise<boolean> {
+  if (!isMappedLinkqPath(workspaceReal)) return false;
+  const queue = [{ folder: workspaceReal, depth: 0 }];
+  let inspectedFolders = 0;
+  const priority = (name: string) => /^linkq\.(?:modules|lists|systems)/i.test(name) ? 0
+    : /^(?:src[\d.\-]*|src-net.*|modules(?:-dev)?|userinterface)$/i.test(name) ? 1 : 2;
+  for (const { folder, depth } of queue) {
+    if (inspectedFolders++ >= LINKQ_DETECT_MAX_ENTRIES) break;
+    const entries = await fs.readdir(folder, { withFileTypes: true }).catch(() => []);
+    if (entries.some(entry => entry.isFile() && (/^LinkQ\.(?:Modules|Lists|Systems)(?:[.\w-]*)\.csproj$/i.test(entry.name) || /^LinkQ.*\.slnx?$/i.test(entry.name)))) return true;
+    if (depth >= 5) continue;
+    const children = entries.filter(entry => entry.isDirectory()
+      && !LINKQ_DETECT_IGNORES.has(entry.name.toLowerCase())
+      && !/^(?:deploy(?:_|$)|_backup|_build|_staging|_.*quarantine|backup\d*$)/i.test(entry.name))
+      .sort((a, b) => priority(a.name) - priority(b.name) || a.name.localeCompare(b.name));
+    for (const entry of children) {
+      if (queue.length >= LINKQ_DETECT_MAX_ENTRIES) break;
+      queue.push({ folder: path.join(folder, entry.name), depth: depth + 1 });
+    }
+  }
+  return false;
+}
+
 /** Profile-owned detector: keeps LINKQ heuristics out of the generic Engineering engine. */
 export async function detectLinkqEngineeringProfile(workspaceReal: string): Promise<boolean> {
+  if (await detectMappedLinkqWorkspace(workspaceReal)) return true;
   let inspected = 0;
   let hasLinkqSolution = false;
   const walk = async (folder: string, depth: number): Promise<void> => {

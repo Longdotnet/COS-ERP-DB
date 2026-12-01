@@ -31,6 +31,13 @@ import {
   verifyEngineeringVerification
 } from './verification-service.js';
 import { inferEngineeringValidationPurpose } from './validation-purpose.js';
+import { createHash } from 'node:crypto';
+import { resolvePath } from '../../main/sandbox.js';
+import { readWorkbookFile } from '../knowledge/xlsx-workbook.js';
+import { checkImplementationContract } from './implementation-contract-service.js';
+import { detectMappedLinkqWorkspace } from './profiles/linkq.js';
+import { checklistStillCurrent, evaluateLinkqChecklist } from './linkq-checklist-service.js';
+import type { executeDatabaseAction } from '../../main/database/service.js';
 
 const VERIFY_BATCH = 20;
 
@@ -56,7 +63,8 @@ async function verifyReviewRefs(
   task: EngineeringTask,
   refs: readonly EngineeringReviewEvidenceRef[],
   roots: readonly Root[],
-  currentReferences: ReadonlySet<string>
+  currentReferences: ReadonlySet<string>,
+  historicalLocalEvidence: ReadonlySet<string> = new Set()
 ): Promise<boolean> {
   if (!refs.length) return true;
   const grouped = new Map<string, EngineeringReviewEvidenceRef[]>();
@@ -64,6 +72,7 @@ async function verifyReviewRefs(
     let scope: string;
     if (ref.origin === 'current_project') {
       if (ref.referenceRootIdentity !== null) return false;
+      if (historicalLocalEvidence.has(ref.evidenceId + ':' + ref.contentHash)) continue;
       scope = engineeringKnowledgeScope(lineage);
     } else {
       const rootIdentity = ref.referenceRootIdentity;
@@ -92,7 +101,8 @@ export async function engineeringQualityGate(
   lineage: EngineeringProjectLineage,
   taskKey: string,
   roots: readonly Root[],
-  workspace?: ResolvedEngineeringLineage['workspace']
+  workspace?: ResolvedEngineeringLineage['workspace'],
+  databaseQuery?: typeof executeDatabaseAction
 ): Promise<EngineeringQualityGateResult> {
   const task = (await getEngineeringTasks(lineage, [taskKey]))[0];
   if (!task) throw new Error(`ENGINEERING_TASK_NOT_FOUND: ${taskKey}`);
@@ -103,6 +113,26 @@ export async function engineeringQualityGate(
   let solutionReviewVerified = true;
   let deliberationVerified = true;
   let impactReviewVerified = true;
+  let contractReviewReady = false;
+  const mappedChecklistRequired = task.implementationContractRequired || Boolean(workspace && await detectMappedLinkqWorkspace(workspace.real));
+  const historicalLocalEvidence = new Set<string>();
+  const liveLocalRefs = (refs: readonly EngineeringEvidenceRef[]) => refs.filter(ref =>
+    !historicalLocalEvidence.has(ref.evidenceId + ':' + ref.contentHash));
+  if (task.implementationContractRequired) {
+    if (!workspace) blockers.push('LinkQ implementation contract requires the current workspace.');
+    else {
+      const contractReview = await checkImplementationContract({ lineage, workspace }, task, roots, 'after', databaseQuery);
+      blockers.push(...contractReview.blockers);
+      contractReviewReady = contractReview.status === 'review_ready';
+      if (contractReviewReady) {
+        for (const ref of task.implementationContract?.preCodeEvidence ?? []) {
+          historicalLocalEvidence.add(ref.evidenceId + ':' + ref.contentHash);
+        }
+      } else evidenceFreshnessVerified = false;
+    }
+  } else if (mappedChecklistRequired) {
+    blockers.push('Mapped LinkQ task requires prepare and a pre-code implementation contract.');
+  }
   const learningRefAssurance = {
     current: 0,
     staleContext: 0,
@@ -154,6 +184,17 @@ export async function engineeringQualityGate(
   }
 
   if (task.openQuestions.length) blockers.push(`${task.openQuestions.length} unresolved engineering question(s).`);
+  // Bind the exact workbook even if the agent removes its open review question.
+  for (const binding of task.workbookBindings ?? []) {
+    try {
+      const file = await resolvePath(roots, binding.virtualPath);
+      const digest = createHash('sha256').update(await readWorkbookFile(file.real)).digest('hex');
+      if (digest !== binding.sourceHash) throw new Error('source content changed');
+    } catch (error) {
+      evidenceFreshnessVerified = false;
+      blockers.push(`Task workbook stale or unavailable: ${binding.virtualPath} (${error instanceof Error ? error.message : String(error)}). Re-prepare against the current workbook.`);
+    }
+  }
   const passed = task.validations.filter(validation => validation.status === 'passed');
   const reportedPassed = passed.filter(validation => !(validation.evidence ?? []).some(ref => ref.relation === 'supports'));
   const evidenceBackedPassed = passed.filter(validation => (validation.evidence ?? []).some(ref => ref.relation === 'supports'));
@@ -217,14 +258,14 @@ export async function engineeringQualityGate(
   }
 
   if (task.evidence.length) {
-    if (!await verifyRefs(lineage, task.evidence, roots)) {
+    if (!await verifyRefs(lineage, liveLocalRefs(task.evidence), roots)) {
       evidenceFreshnessVerified = false;
       blockers.push('One or more task evidence references are stale, missing or mismatched.');
     }
   }
 
   if (task.prepared) {
-    if (task.analogueEvidence.length && !await verifyRefs(lineage, task.analogueEvidence, roots)) {
+    if (task.analogueEvidence.length && !await verifyRefs(lineage, liveLocalRefs(task.analogueEvidence), roots)) {
       evidenceFreshnessVerified = false;
       blockers.push('One or more prepared analogue evidence references are stale, missing or mismatched.');
     }
@@ -243,14 +284,16 @@ export async function engineeringQualityGate(
       blockers.push('One or more prepared reference analogue evidence items are stale, unauthorized or mismatched.');
     }
     const preparedAnalogueCount = task.analogueEvidence.length + task.referenceAnalogueEvidence.length;
-    if (task.authorizedReferences.length) {
+    // The mapped contract has exact, independently hashed analogue files and
+    // explicit reference/exception rules; the generic discovery count is advisory here.
+    if (!contractReviewReady && task.authorizedReferences.length) {
       if (!task.analogueEvidence.length) blockers.push('Prepared reference workflow lacks evidence from the existing target project counterpart.');
       for (const reference of task.authorizedReferences) {
         if (!task.referenceAnalogueEvidence.some(ref => ref.referenceRootIdentity === reference.rootIdentity)) {
           blockers.push(`Prepared reference workflow lacks implementation evidence from ${reference.virtualPath}.`);
         }
       }
-    } else if (preparedAnalogueCount < 3) {
+    } else if (!contractReviewReady && preparedAnalogueCount < 3) {
       blockers.push(`Prepared workflow has only ${preparedAnalogueCount} independent analogue(s) from the current project or authorized references; at least 3 are required before project-native implementation is considered grounded.`);
     }
     if (preparedAnalogueCount > 7) {
@@ -335,7 +378,7 @@ export async function engineeringQualityGate(
           deliberationVerified = false;
           blockers.push(`Solution option ${option.key} must record at least one trade-off.`);
         }
-        if (!await verifyReviewRefs(lineage, task, option.evidence, roots, currentReferenceRoots)) {
+        if (!await verifyReviewRefs(lineage, task, option.evidence, roots, currentReferenceRoots, historicalLocalEvidence)) {
           evidenceFreshnessVerified = false;
           solutionReviewVerified = false;
           deliberationVerified = false;
@@ -414,7 +457,7 @@ export async function engineeringQualityGate(
       if (comparison.currentEvidence.some(ref => ref.origin !== 'current_project' || ref.referenceRootIdentity !== null)) {
         solutionReviewVerified = false;
         blockers.push(`Requirement comparison current evidence has invalid provenance: ${comparison.requirement}`);
-      } else if (!await verifyReviewRefs(lineage, task, comparison.currentEvidence, roots, currentReferenceRoots)) {
+      } else if (!await verifyReviewRefs(lineage, task, comparison.currentEvidence, roots, currentReferenceRoots, historicalLocalEvidence)) {
         evidenceFreshnessVerified = false;
         solutionReviewVerified = false;
         blockers.push(`Requirement comparison current evidence is stale or mismatched: ${comparison.requirement}`);
@@ -442,7 +485,7 @@ export async function engineeringQualityGate(
         solutionReviewVerified = false;
         blockers.push(`Solution finding ${finding.key} references requirement(s) outside the current task.`);
       }
-      if (!await verifyReviewRefs(lineage, task, finding.evidence, roots, currentReferenceRoots)) {
+      if (!await verifyReviewRefs(lineage, task, finding.evidence, roots, currentReferenceRoots, historicalLocalEvidence)) {
         evidenceFreshnessVerified = false;
         solutionReviewVerified = false;
         blockers.push(`Solution finding evidence is stale, unauthorized or mismatched: ${finding.key}.`);
@@ -600,7 +643,9 @@ export async function engineeringQualityGate(
     }
   }
   if (task.remainingRisks.length) attention.push(`${task.remainingRisks.length} remaining risk(s) are recorded.`);
-  if (!task.validations.length) {
+  const investigationOnly = mappedChecklistRequired && contractReviewReady && task.implementationContract?.plan.mode === 'investigation';
+  const scriptOnly = mappedChecklistRequired && contractReviewReady && task.implementationContract?.plan.mode === 'sql_only';
+  if (!task.validations.length && !investigationOnly) {
     attention.push('No validation result is recorded for this task; quality_gate cannot establish implementation completion.');
   }
 
@@ -613,8 +658,22 @@ export async function engineeringQualityGate(
     && commandVerifications.every(item => item.status === 'current-pass');
   const hasSubstantiveExecution = commandVerifications.some(item =>
     item.status === 'current-pass' && ['build', 'test', 'typecheck'].includes(item.purpose));
-  if (executionReplayed && !hasSubstantiveExecution) {
+  if (executionReplayed && !hasSubstantiveExecution && !scriptOnly && !investigationOnly) {
     attention.push('Machine validation ran only custom/lint commands; at least one build, test or typecheck verification is required for Machine Verified.');
+  }
+  const baseGateReady = blockers.length === 0 && attention.length === 0;
+  const linkqChecklist = mappedChecklistRequired
+    ? await evaluateLinkqChecklist(lineage, task, resolved, roots, contractReviewReady, {
+        evidenceFreshnessVerified, referenceBindingsVerified, solutionReviewVerified, deliberationVerified,
+        impactReviewVerified, commandVerifications, scaleVerification
+      }, verificationRecords)
+    : undefined;
+  if (linkqChecklist) {
+    const { counts } = linkqChecklist;
+    if (counts.failed || counts.blocked) blockers.push(`LinkQ checklist: ${counts.failed} failed, ${counts.blocked} blocked. Review the criterion evidence.`);
+    if (counts.pending) attention.push(`LinkQ checklist: ${counts.pending} pending criteria. Agent review and required machine evidence are incomplete.`);
+    if (!linkqChecklist.complete && !counts.failed && !counts.blocked && !counts.pending) blockers.push('LinkQ checklist review is stale.');
+    if (!baseGateReady || blockers.length || (attention.length && linkqChecklist.delivery !== 'script_ready')) linkqChecklist.delivery = 'not_ready';
   }
   const candidateMachineVerified = blockers.length === 0
     && attention.length === 0
@@ -639,6 +698,16 @@ export async function engineeringQualityGate(
       }
     }
   }
+  if (linkqChecklist && resolved && linkqChecklist.delivery !== 'not_ready') {
+    const latestRecords = await getEngineeringVerifications(lineage, task.key);
+    if (latestRecords.map(r => r.id).join(',') !== verificationRecords.map(r => r.id).join(',')
+      || !await checklistStillCurrent(resolved, task, roots, linkqChecklist.reviewDigest)) {
+      blockers.push('LinkQ checklist/task/files or verification receipts changed during the gate; run it again.');
+      linkqChecklist.reviewCurrent = false;
+      linkqChecklist.complete = false;
+    }
+  }
+  if (linkqChecklist && (blockers.length || !baseGateReady || (attention.length && linkqChecklist.delivery !== 'script_ready'))) linkqChecklist.delivery = 'not_ready';
   const machineVerified = blockers.length === 0
     && attention.length === 0
     && executionReplayed
@@ -660,6 +729,7 @@ export async function engineeringQualityGate(
     status: blockers.length ? 'blocked' : attention.length ? 'attention' : 'pass',
     blockers,
     attention,
+    ...(linkqChecklist ? { linkqChecklist } : {}),
     assurance: {
       evidenceFreshnessVerified,
       referenceBindingsVerified,

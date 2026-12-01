@@ -13,6 +13,9 @@ not a dependency.
 
 Other dependency notices are collected directly from the installed packages. The @img native
 packages publish composite library attribution in their README files; those are also preserved.
+The saxes 6.0.0 npm tarball omits its ISC license file. The complete upstream text, including
+historical notices, is preserved in saxes-6.0.0-LICENSE from
+https://github.com/lddubeau/saxes/blob/v6.0.0/LICENSE (retrieved 2026-12-01).
 The platform-specific `@napi-rs/canvas-*` binary packages declare MIT but omit the repository
 license from their npm tarballs. `napi-rs-canvas-LICENSE` is the complete MIT license shipped by
 their parent `@napi-rs/canvas` package from the same release and repository.

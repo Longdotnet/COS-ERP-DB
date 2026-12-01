@@ -22,6 +22,12 @@ import {
 } from '../engineering/verification-service.js';
 import { fail, type SurfaceRegistrar, type ToolAnnotations, type ToolResult } from '../../main/mcp/kernel.js';
 import { toolDeclaration } from '../../main/mcp/tool-declarations.js';
+import { resolvePath } from '../../main/sandbox.js';
+import { validateImageBytes } from '../../main/codex/view-image.js';
+import { extractVisibleWorkbook, readWorkbookFile, readWorkbookPicture, workbookInventory } from '../knowledge/xlsx-workbook.js';
+import { renderWorkbookRange } from '../knowledge/xlsx-render.js';
+import { checkImplementationContract, putImplementationContract } from '../engineering/implementation-contract-service.js';
+import { putLinkqChecklist } from '../engineering/linkq-checklist-service.js';
 
 type EngineeringAction =
   | 'context'
@@ -43,7 +49,30 @@ type EngineeringAction =
   | 'performance_get'
   | 'history_benchmark'
   | 'codex_history_benchmark'
+  | 'workbook_inspect'
+  | 'contract_put'
+  | 'contract_check'
+  | 'checklist_put'
   | 'quality_gate';
+
+const workbookInspectionSchema = z.discriminatedUnion('mode', [
+  z.object({ mode: z.literal('inventory'), path: z.string().min(1).max(4096),
+    taskKey: z.string().min(1).max(160).optional() }).strict(),
+  z.object({ mode: z.literal('scan'), path: z.string().min(1).max(4096),
+    sourceHash: z.string().regex(/^[a-f0-9]{64}$/), sheetIndex: z.number().int().min(0).default(0),
+    offset: z.number().int().min(0).default(0), taskKey: z.string().min(1).max(160).optional() }).strict(),
+  z.object({ mode: z.literal('sheet'), path: z.string().min(1).max(4096),
+    sheet: z.string().min(1).max(128), sourceHash: z.string().regex(/^[a-f0-9]{64}$/),
+    offset: z.number().int().min(0).default(0), visualOffset: z.number().int().min(0).default(0),
+    taskKey: z.string().min(1).max(160).optional() }).strict(),
+  z.object({ mode: z.literal('picture'), path: z.string().min(1).max(4096),
+    sheet: z.string().min(1).max(128), sourceHash: z.string().regex(/^[a-f0-9]{64}$/),
+    visualId: z.string().min(1).max(128),
+    taskKey: z.string().min(1).max(160).optional() }).strict(),
+  z.object({ mode: z.literal('render'), path: z.string().min(1).max(4096),
+    sheet: z.string().min(1).max(128), sourceHash: z.string().regex(/^[a-f0-9]{64}$/),
+    range: z.string().min(3).max(32), taskKey: z.string().min(1).max(160).optional() }).strict()
+]);
 
 function result(value: unknown): ToolResult {
   return {
@@ -64,14 +93,14 @@ export function registerEngineeringTool(reg: SurfaceRegistrar): void {
     'engineering',
     toolDeclaration('engineering', () => ({
       title: 'Project-Native Engineering',
-      description: 'Project-bound task prep, evidence, impact review, incident verification, learning, validation, profiles and quality gates. history_benchmark reads aggregate metrics from recorded COS chats with explicit scope. codex_history_benchmark reads aggregate metrics for explicitly selected local Codex sessionIds (item JSON).',
+      description: 'Project-bound task prep, evidence, impact review, incident verification, learning, validation, profiles and quality gates. prepare accepts workbookPaths for explicit task-bound XLSX, including approved Downloads. workbook_inspect item JSON: mode inventory, scan, sheet, picture, or render; path; taskKey for task binding; sourceHash for non-inventory; scan uses sheetIndex/offset cursor; sheet name for sheet/picture/render; visualId for picture; bounded A1 range for native Excel render (Windows, command permission). Only visible sheets; picture and render return images. Mapped LinkQ prepare returns implementation contract request schema; contract_put item JSON {taskKey,expectedRevision,plan}, then contract_check {taskKey,phase:before|after}; resolve blockers before edits. history_benchmark reads aggregate metrics from recorded COS chats with explicit scope. codex_history_benchmark reads aggregate metrics for explicitly selected local Codex sessionIds (item JSON).',
       inputSchema: z.object({
         action: z.enum([
           'context', 'profile_get', 'prepare', 'discover',
           'task_put', 'task_get', 'task_history',
           'convention_put', 'convention_search', 'convention_get', 'convention_history',
           'validation_run', 'validation_get', 'impact_get', 'impact_put', 'incident_verify', 'performance_get',
-          'history_benchmark', 'codex_history_benchmark', 'quality_gate'
+          'history_benchmark', 'codex_history_benchmark', 'workbook_inspect', 'contract_put', 'contract_check', 'checklist_put', 'quality_gate'
         ] satisfies EngineeringAction[]),
         profile: z.string().trim().min(1).max(80).optional(),
         runtimeFamily: z.string().trim().min(1).max(120).optional(),
@@ -82,7 +111,7 @@ export function registerEngineeringTool(reg: SurfaceRegistrar): void {
         limit: z.number().int().min(1).max(50).optional()
       }).strict().superRefine((input, ctx) => {
         const put = input.action === 'prepare' || input.action === 'task_put' || input.action === 'convention_put'
-          || input.action === 'validation_run' || input.action === 'impact_put' || input.action === 'incident_verify' || input.action === 'history_benchmark' || input.action === 'codex_history_benchmark';
+          || input.action === 'validation_run' || input.action === 'impact_put' || input.action === 'incident_verify' || input.action === 'history_benchmark' || input.action === 'codex_history_benchmark' || input.action === 'workbook_inspect' || input.action === 'contract_put' || input.action === 'contract_check' || input.action === 'checklist_put';
         const search = input.action === 'discover' || input.action === 'convention_search';
         const keyed = ['task_get', 'task_history', 'convention_get', 'convention_history', 'validation_get', 'impact_get', 'performance_get', 'quality_gate'].includes(input.action);
         if (put !== (input.item !== undefined)) {
@@ -108,6 +137,69 @@ export function registerEngineeringTool(reg: SurfaceRegistrar): void {
       const run = async (): Promise<ToolResult> => {
         try {
           if (input.action === 'profile_get') return result(engineeringProfile(input.profile));
+          if (input.action === 'workbook_inspect') {
+            const request = workbookInspectionSchema.parse(parseJson<unknown>(input.item, 'workbook_inspect'));
+            const file = await resolvePath(reg.ctx.roots, request.path);
+            if (!file.real.toLowerCase().endsWith('.xlsx')) throw new Error('Workbook inspection requires an XLSX file.');
+            const buffer = await readWorkbookFile(file.real);
+            const inventory = workbookInventory(buffer);
+            if (request.taskKey) {
+              const owner = await resolveEngineeringLineage();
+              const task = (await getEngineeringTasks(owner.lineage, [request.taskKey]))[0];
+              const binding = task?.workbookBindings.find(item => item.virtualPath === file.virtual);
+              if (!binding) throw new Error('Workbook is not bound to this project task. Use prepare with workbookPaths first.');
+              if (binding.sourceHash !== inventory.sourceHash) throw new Error('Task workbook changed; re-prepare the task.');
+            }
+            if (request.mode === 'inventory') return result({ path: file.virtual, ...inventory });
+            if (request.mode === 'scan') {
+              if (inventory.sourceHash !== request.sourceHash) throw new Error('Workbook changed since inventory; inspect it again.');
+              if (request.sheetIndex >= inventory.visible.length) throw new Error('Scan cursor is outside visible sheet inventory.');
+              const names = inventory.visible.slice(request.sheetIndex, request.sheetIndex + 6).map(sheet => sheet.name);
+              const sheets = extractVisibleWorkbook(buffer, names).sheets;
+              const blocks: Array<{ name: string; sheetIndex: number; offset: number; text: string; visualCount: number; complete: boolean }> = [];
+              let remaining = 24_000;
+              let next: { sheetIndex: number; offset: number } | null = null;
+              for (const [index, sheet] of sheets.entries()) {
+                const sheetIndex = request.sheetIndex + index, offset = index === 0 ? request.offset : 0;
+                if (offset >= sheet.text.length) throw new Error('Scan offset is outside sheet text.');
+                const end = Math.min(sheet.text.length, offset + remaining);
+                blocks.push({ name: sheet.name, sheetIndex, offset, text: sheet.text.slice(offset, end), visualCount: sheet.visuals.length, complete: end === sheet.text.length });
+                remaining -= end - offset;
+                if (end < sheet.text.length) { next = { sheetIndex, offset: end }; break; }
+                next = sheetIndex + 1 < inventory.visible.length ? { sheetIndex: sheetIndex + 1, offset: 0 } : null;
+                if (!remaining) break;
+              }
+              return result({ path: file.virtual, sourceHash: inventory.sourceHash, visibleCount: inventory.visible.length, blocks, next, review: 'Follow next until null; inspect each visual separately. Text delivery does not establish semantic review.' });
+            }
+            if (request.mode === 'render') {
+              return reg.guarded('command', 'engineering', async () => {
+                const rendered = await renderWorkbookRange(buffer, request.sheet, request.sourceHash, request.range);
+                const mimeType = await validateImageBytes(rendered.bytes);
+                return { content: [
+                  { type: 'text' as const, text: JSON.stringify({ path: file.virtual, sheet: request.sheet, range: rendered.range, sourceHash: rendered.sourceHash, renderer: rendered.renderer, review: 'Native print-layout preview of the selected range; inspect the image, not just its delivery. Split large areas and include all relevant anchors.' }) },
+                  { type: 'image' as const, data: rendered.bytes.toString('base64'), mimeType }
+                ] };
+              });
+            }
+            if (request.mode === 'picture') {
+              const picture = readWorkbookPicture(buffer, request.sheet, request.visualId, request.sourceHash);
+              const mimeType = await validateImageBytes(picture.bytes);
+              return { content: [
+                { type: 'text' as const, text: JSON.stringify({ path: file.virtual, sheet: request.sheet, sourceHash: picture.inventory.sourceHash, visual: picture.visual, review: 'Image delivered; visual interpretation is not automatically verified.' }) },
+                { type: 'image' as const, data: picture.bytes.toString('base64'), mimeType }
+              ] };
+            }
+            if (inventory.sourceHash !== request.sourceHash) throw new Error('Workbook changed since inventory; inspect it again.');
+            const sheet = extractVisibleWorkbook(buffer, request.sheet).sheets[0]!;
+            const end = Math.min(sheet.text.length, request.offset + 12_000);
+            const visuals = sheet.visuals.slice(request.visualOffset, request.visualOffset + 25);
+            return result({ path: file.virtual, sourceHash: inventory.sourceHash, name: sheet.name, id: sheet.id,
+              meaningfulCells: sheet.meaningfulCells, text: sheet.text.slice(request.offset, end),
+              nextOffset: end < sheet.text.length ? end : null, visualCount: sheet.visuals.length,
+              visuals: visuals.map(visual => ({ ...visual, text: visual.text.slice(0, 500), textTruncated: visual.text.length > 500 })),
+              nextVisualOffset: request.visualOffset + visuals.length < sheet.visuals.length ? request.visualOffset + visuals.length : null,
+              limitations: sheet.limitations.slice(0, 50), limitationsTruncated: sheet.limitations.length > 50 });
+          }
           if (input.action === 'codex_history_benchmark') {
             const request = codexHistorySchema.parse(parseJson<unknown>(input.item, 'codex_history_benchmark'));
             return result(await collectCodexHistory(request));
@@ -143,6 +235,14 @@ export function registerEngineeringTool(reg: SurfaceRegistrar): void {
           }
           if (input.action === 'task_put') {
             return result(await putEngineeringTask(lineage, parseJson<EngineeringTaskInput>(input.item, 'task_put')));
+          }
+          if (input.action === 'contract_put') return result(await putImplementationContract(resolved, parseJson<unknown>(input.item, 'contract_put'), reg.ctx.roots));
+          if (input.action === 'checklist_put') return result(await putLinkqChecklist(resolved, parseJson<unknown>(input.item, 'checklist_put'), reg.ctx.roots));
+          if (input.action === 'contract_check') {
+            const request = z.object({ taskKey: z.string().min(1).max(160), phase: z.enum(['before', 'after']).default('before') }).strict().parse(parseJson<unknown>(input.item, 'contract_check'));
+            const task = (await getEngineeringTasks(lineage, [request.taskKey]))[0];
+            if (!task) throw new Error('Engineering task not found.');
+            return result(await checkImplementationContract(resolved, task, reg.ctx.roots, request.phase));
           }
           if (input.action === 'task_get') {
             const tasks = await getEngineeringTasks(lineage, input.items!);
@@ -183,7 +283,7 @@ export function registerEngineeringTool(reg: SurfaceRegistrar): void {
           };
           let taskKey = input.items?.[0] ?? '__unattributed__';
           if (input.action === 'prepare' || input.action === 'task_put' || input.action === 'validation_run'
-            || input.action === 'impact_put' || input.action === 'incident_verify') {
+            || input.action === 'impact_put' || input.action === 'incident_verify' || input.action === 'contract_put' || input.action === 'contract_check' || input.action === 'checklist_put') {
             try {
               const parsed = JSON.parse(input.item ?? '{}') as { taskKey?: unknown; key?: unknown };
               const selected = parsed.taskKey ?? parsed.key;
@@ -200,7 +300,7 @@ export function registerEngineeringTool(reg: SurfaceRegistrar): void {
         }
       };
       if (input.action === 'prepare' || input.action === 'task_put' || input.action === 'convention_put'
-        || input.action === 'impact_put' || input.action === 'incident_verify') return reg.guarded('edit', 'engineering', run);
+        || input.action === 'impact_put' || input.action === 'incident_verify' || input.action === 'contract_put' || input.action === 'checklist_put') return reg.guarded('edit', 'engineering', run);
       if (input.action === 'validation_run') {
         let kind: unknown;
         try { kind = (JSON.parse(input.item ?? '{}') as { kind?: unknown }).kind; } catch { kind = null; }

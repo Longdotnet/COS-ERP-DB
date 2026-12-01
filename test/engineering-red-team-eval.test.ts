@@ -12,7 +12,7 @@ import {
 import { prepareEngineeringTask } from '../src/cos-erp-db/engineering/prepare-service.js';
 import { engineeringQualityGate } from '../src/cos-erp-db/engineering/quality-gate.js';
 import { initEngineeringStore, resetEngineeringStoreForTests } from '../src/cos-erp-db/engineering/store.js';
-import { putEngineeringTask } from '../src/cos-erp-db/engineering/task-service.js';
+import { getEngineeringTasks, putEngineeringTask } from '../src/cos-erp-db/engineering/task-service.js';
 import { runEngineeringValidation } from '../src/cos-erp-db/engineering/verification-service.js';
 import { knowledgeSha256 } from '../src/cos-erp-db/knowledge/evidence.js';
 import { indexKnowledge, resetKnowledgeSearchCacheForTests, searchKnowledge } from '../src/cos-erp-db/knowledge/service.js';
@@ -163,8 +163,11 @@ describe('Project-Native Engineering executable red-team eval', () => {
       'word/document.xml': strToU8('<?xml version="1.0"?><w:document xmlns:w="urn:test"><w:body><w:p><w:r><w:t>AttachmentScreen Word requirement</w:t></w:r></w:p></w:body></w:document>')
     }));
     await fs.writeFile(path.join(projectB, 'req.xlsx'), zipSync({
-      'xl/sharedStrings.xml': strToU8('<sst><si><t>AttachmentScreen Excel requirement</t></si></sst>'),
-      'xl/worksheets/sheet1.xml': strToU8('<worksheet><sheetData><row><c r="A1" t="s"><v>0</v></c></row></sheetData></worksheet>')
+      '_rels/.rels': strToU8('<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>'),
+      'xl/workbook.xml': strToU8('<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Requirements" sheetId="1" r:id="rId1"/></sheets></workbook>'),
+      'xl/_rels/workbook.xml.rels': strToU8('<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/></Relationships>'),
+      'xl/sharedStrings.xml': strToU8('<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>AttachmentScreen Excel requirement</t></si></sst>'),
+      'xl/worksheets/sheet1.xml': strToU8('<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row><c r="A1" t="s"><v>0</v></c></row></sheetData></worksheet>')
     }));
     await fs.writeFile(path.join(projectB, 'req.pdf'), minimalPdf('AttachmentScreen PDF requirement'));
     await fs.writeFile(path.join(projectB, 'scan.pdf'), minimalPdf(''));
@@ -208,6 +211,49 @@ describe('Project-Native Engineering executable red-team eval', () => {
     const gate = await engineeringQualityGate(r.lineage, erased.key, roots, r.workspace);
     expect(gate.status).toBe('blocked');
     expect(gate.blockers.join(' ')).toContain('only 0 independent analogue');
+  });
+
+  it('binds an explicit external workbook only to its task and blocks stale source even after clearing review questions', async () => {
+    const target = resolved(projectB, '/b', 'linkq');
+    const downloads = path.join(directory, 'downloads');
+    await fs.mkdir(downloads);
+    const allRoots = [...roots, { name: 'downloads', path: downloads }];
+    for (const [name, extra] of [['A.cs', ''], ['B.cs', ' int X=1;'], ['C.cs', ' int X=2;']] as const) {
+      await fs.writeFile(path.join(projectB, name), `class ${name[0]} { void WorkbookTask() {${extra}} }`, 'utf8');
+    }
+    const ns = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+    const rel = (id: string, type: string, to: string) => `<Relationship Id="${id}" Type="${ns}/${type}" Target="${to}"/>`;
+    const rels = (content: string) => strToU8(`<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${content}</Relationships>`);
+    const s = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+    const workbook = (value: string) => zipSync({
+      '_rels/.rels': rels(rel('root', 'officeDocument', 'xl/workbook.xml')),
+      'xl/workbook.xml': strToU8(`<workbook xmlns="${s}" xmlns:r="${ns}"><sheets><sheet name="Requirement" sheetId="1" r:id="one"/><sheet name="Hidden" state="hidden" sheetId="2" r:id="two"/></sheets></workbook>`),
+      'xl/_rels/workbook.xml.rels': rels(rel('one', 'worksheet', 'worksheets/sheet1.xml') + rel('two', 'worksheet', 'worksheets/sheet2.xml')),
+      'xl/worksheets/sheet1.xml': strToU8(`<worksheet xmlns="${s}"><sheetData><row><c r="A1" t="inlineStr"><is><t>${value}</t></is></c></row></sheetData></worksheet>`),
+      'xl/worksheets/sheet2.xml': strToU8('malformed HIDDEN_TASK_SECRET')
+    });
+    const file = path.join(downloads, 'req.xlsx');
+    await fs.writeFile(file, workbook('EXTERNAL_TASK_ONLY'));
+    const prepared = await prepareEngineeringTask(target, {
+      taskKey: 'external-workbook', goal: 'WorkbookTask', workbookPaths: ['/downloads/req.xlsx'],
+      analogueQuery: 'WorkbookTask'
+    }, allRoots);
+    expect(prepared.task.workbookBindings).toMatchObject([{ virtualPath: '/downloads/req.xlsx',
+      visibleSheets: ['Requirement'], excludedCount: 1, provenance: 'explicit_task_input' }]);
+    expect(prepared.workbookContexts[0]?.sheets).toMatchObject([{ name: 'Requirement', meaningfulCells: 1 }]);
+    expect(JSON.stringify(prepared)).not.toContain('HIDDEN_TASK_SECRET');
+    expect(prepared.task.openQuestions.join(' ')).toContain('Review every visible sheet');
+    const knowledge = await searchKnowledge({ scope: engineeringKnowledgeScope(target.lineage), query: 'EXTERNAL_TASK_ONLY', kinds: ['document'] });
+    expect(knowledge.hits).toEqual([]);
+    expect(await getEngineeringTasks(resolved(projectA, '/a', 'linkq').lineage, ['external-workbook'])).toEqual([]);
+    const revised = await putEngineeringTask(target.lineage, { key: 'external-workbook', openQuestions: [], expectedRevision: prepared.task.revision });
+    expect(revised.workbookBindings).toEqual(prepared.task.workbookBindings);
+    await fs.writeFile(file, workbook('EXTERNAL_TASK_REVISED'));
+    const gate = await engineeringQualityGate(target.lineage, revised.key, allRoots, target.workspace);
+    expect(gate.assurance.evidenceFreshnessVerified).toBe(false);
+    expect(gate.blockers.join(' ')).toContain('Task workbook stale or unavailable');
+    expect(gate.assurance.machineVerified).toBe(false);
+    await expect(prepareEngineeringTask(target, { taskKey: 'outside', goal: 'WorkbookTask', workbookPaths: ['/missing/req.xlsx'] }, allRoots)).rejects.toThrow();
   });
 
   it('ATTACK shallow deliberation: cannot bypass comparison with one fake option or unmapped implementation', async () => {

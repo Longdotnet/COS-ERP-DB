@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { unzipSync } from 'fflate';
+import { extractVisibleWorkbook, MAX_WORKBOOK_BYTES, readWorkbookFile } from './xlsx-workbook.js';
 
 const MAX_DOCUMENT_BYTES = 32 * 1024 * 1024;
 const MAX_OFFICE_ENTRY_BYTES = 8 * 1024 * 1024;
@@ -62,13 +63,12 @@ function archiveText(files: Record<string, Uint8Array>, name: string): string | 
   return value ? Buffer.from(value).toString('utf8') : null;
 }
 
-function relevantOfficeEntry(extension: '.docx' | '.pptx' | '.xlsx', name: string): boolean {
+function relevantOfficeEntry(extension: '.docx' | '.pptx', name: string): boolean {
   if (extension === '.docx') return /^word\/(?:document|header\d+|footer\d+)\.xml$/i.test(name);
-  if (extension === '.pptx') return /^ppt\/slides\/slide\d+\.xml$/i.test(name);
-  return name === 'xl/sharedStrings.xml' || /^xl\/worksheets\/sheet\d+\.xml$/i.test(name);
+  return /^ppt\/slides\/slide\d+\.xml$/i.test(name);
 }
 
-function unzipOfficeDocument(buffer: Buffer, extension: '.docx' | '.pptx' | '.xlsx'): Record<string, Uint8Array> {
+function unzipOfficeDocument(buffer: Buffer, extension: '.docx' | '.pptx'): Record<string, Uint8Array> {
   let expandedBytes = 0;
   const files = unzipSync(buffer, {
     filter: file => {
@@ -104,14 +104,6 @@ function extractDocx(files: Record<string, Uint8Array>): ExtractedDocumentPart[]
   return parts;
 }
 
-function xmlTextNodes(xml: string): string[] {
-  const values: string[] = [];
-  for (const match of xml.matchAll(/<t(?:\s[^>]*)?>([\s\S]*?)<\/t>/gi)) {
-    values.push(cleanText(decodeXml(match[1] ?? '')));
-  }
-  return values;
-}
-
 function extractPptx(files: Record<string, Uint8Array>): ExtractedDocumentPart[] {
   const names = Object.keys(files)
     .filter(name => /^ppt\/slides\/slide\d+\.xml$/i.test(name))
@@ -126,52 +118,6 @@ function extractPptx(files: Record<string, Uint8Array>): ExtractedDocumentPart[]
     const text = xmlBodyText(xml, /<\/a:p>/gi, /<a:(?:br|tab)(?:\s[^>]*)?\/?\s*>/gi);
     return text ? [{ part: `slide ${index + 1}`, page: index + 1, text }] : [];
   });
-}
-
-function cellValue(body: string, type: string | null, shared: readonly string[]): string {
-  if (type === 'inlineStr') return xmlTextNodes(body).join('');
-  const value = body.match(/<v(?:\s[^>]*)?>([\s\S]*?)<\/v>/i)?.[1];
-  if (value === undefined) return xmlTextNodes(body).join('');
-  const decoded = decodeXml(value);
-  if (type === 's') {
-    const index = Number.parseInt(decoded, 10);
-    return Number.isInteger(index) && shared[index] !== undefined ? shared[index]! : decoded;
-  }
-  return decoded;
-}
-
-function extractXlsx(files: Record<string, Uint8Array>): ExtractedDocumentPart[] {
-  const sharedXml = archiveText(files, 'xl/sharedStrings.xml');
-  const shared = sharedXml
-    ? [...sharedXml.matchAll(/<si(?:\s[^>]*)?>([\s\S]*?)<\/si>/gi)].map(match => xmlTextNodes(match[1] ?? '').join(''))
-    : [];
-  const names = Object.keys(files)
-    .filter(name => /^xl\/worksheets\/sheet\d+\.xml$/i.test(name))
-    .sort((a, b) => {
-      const left = Number(a.match(/sheet(\d+)/i)?.[1] ?? 0);
-      const right = Number(b.match(/sheet(\d+)/i)?.[1] ?? 0);
-      return left - right;
-    });
-  const parts: ExtractedDocumentPart[] = [];
-  for (const [sheetIndex, name] of names.entries()) {
-    const xml = archiveText(files, name);
-    if (!xml) continue;
-    const lines: string[] = [];
-    for (const row of xml.matchAll(/<row(?:\s[^>]*)?>([\s\S]*?)<\/row>/gi)) {
-      const cells: string[] = [];
-      for (const cell of (row[1] ?? '').matchAll(/<c([^>]*)>([\s\S]*?)<\/c>/gi)) {
-        const attributes = cell[1] ?? '';
-        const reference = attributes.match(/\br="([^"]+)"/i)?.[1] ?? '';
-        const type = attributes.match(/\bt="([^"]+)"/i)?.[1] ?? null;
-        const value = cleanText(cellValue(cell[2] ?? '', type, shared));
-        if (value) cells.push(reference ? `${reference}=${value}` : value);
-      }
-      if (cells.length) lines.push(cells.join('\t'));
-    }
-    const text = cleanText(lines.join('\n'));
-    if (text) parts.push({ part: `sheet ${sheetIndex + 1}`, page: null, text });
-  }
-  return parts;
 }
 
 async function extractPdf(buffer: Buffer): Promise<ExtractedDocumentPart[]> {
@@ -202,11 +148,12 @@ async function extractPdf(buffer: Buffer): Promise<ExtractedDocumentPart[]> {
 export async function extractDocument(realPath: string): Promise<ExtractedDocument> {
   const stat = await fs.stat(realPath);
   if (!stat.isFile()) throw new Error('Knowledge document source must be a file.');
-  if (stat.size > MAX_DOCUMENT_BYTES) {
-    throw new Error(`Document is too large to index safely (${stat.size} bytes; maximum ${MAX_DOCUMENT_BYTES}).`);
-  }
-  const buffer = await fs.readFile(realPath);
   const extension = path.extname(realPath).toLowerCase();
+  const maxBytes = extension === '.xlsx' ? MAX_WORKBOOK_BYTES : MAX_DOCUMENT_BYTES;
+  if (stat.size > maxBytes) {
+    throw new Error(`Document is too large to index safely (${stat.size} bytes; maximum ${maxBytes}).`);
+  }
+  const buffer = extension === '.xlsx' ? await readWorkbookFile(realPath) : await fs.readFile(realPath);
   const limitations = knowledgeDocumentStaticLimitations(realPath);
   let parts: ExtractedDocumentPart[];
   if (PLAIN_EXTENSIONS.has(extension)) {
@@ -215,9 +162,16 @@ export async function extractDocument(realPath: string): Promise<ExtractedDocume
     parts = cleanText(text) ? [{ part: null, page: null, text: cleanText(text) }] : [];
   } else if (extension === '.pdf') {
     parts = await extractPdf(buffer);
-  } else if (extension === '.docx' || extension === '.pptx' || extension === '.xlsx') {
+  } else if (extension === '.xlsx') {
+    const workbook = extractVisibleWorkbook(buffer);
+    parts = [{
+      part: 'workbook:visible:v1', page: null,
+      text: 'Visible sheets: ' + workbook.inventory.visible.map(sheet => sheet.name).join(' | ') + '\nExcluded hidden/veryHidden sheets: ' + workbook.inventory.excludedCount
+    }, ...workbook.sheets.map(sheet => ({ part: 'worksheet:' + sheet.name, page: null, text: sheet.text }))];
+    limitations.push(...workbook.inventory.limitations, ...workbook.sheets.flatMap(sheet => sheet.limitations.map(note => sheet.name + ': ' + note)));
+  } else if (extension === '.docx' || extension === '.pptx') {
     const files = unzipOfficeDocument(buffer, extension);
-    parts = extension === '.docx' ? extractDocx(files) : extension === '.pptx' ? extractPptx(files) : extractXlsx(files);
+    parts = extension === '.docx' ? extractDocx(files) : extractPptx(files);
   } else {
     throw new Error(`Unsupported knowledge document type: ${extension || '(no extension)'}`);
   }
@@ -231,6 +185,9 @@ export async function extractDocument(realPath: string): Promise<ExtractedDocume
 }
 
 export function knowledgeDocumentStaticLimitations(pathname: string): string[] {
+  if (path.extname(pathname).toLowerCase() === '.xlsx') {
+    return ['XLSX evidence indexes visible sheets and visual metadata; use workbook_inspect to inspect embedded pictures and independently render other drawings. Text/metadata are not visual review.'];
+  }
   return path.extname(pathname).toLowerCase() === '.pdf'
     ? ['PDF indexing extracts embedded text only; image-only/scanned pages require OCR outside this indexer.']
     : [];
