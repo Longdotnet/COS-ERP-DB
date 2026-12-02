@@ -654,11 +654,12 @@ describe('native Project entry readiness', () => {
   // editor and gave up: "could not open the source Project", every time. That message is the app's own, so
   // it is recognised like a brief; the mention label that follows it is allowed, a person's words are not.
   it.each([
-    ['the first message of a chat this app typed, followed by its mention label', 'own', ' Chat On Steroids Core', true],
+    ['the first message of a chat this app typed, followed by its mention label', 'own', ' COS ERP DB Core', true],
     ['that message with no label', 'own', '', true],
     ['that message followed by a label that is not this installation\'s connector', 'own', ' Some Other App', false],
     ['that message followed by a person\'s note', 'own', '\n\nAlso check the SMTP port, please, and then summarise what you found about the mail service in three short paragraphs for the team lead.', false],
-    ['a first message this app never typed', 'foreign', ' Chat On Steroids Core', false]
+    ['that message followed by an unconfigured pre-fork connector label', 'own', ' Chat On Steroids Core', false],
+    ['a first message this app never typed', 'foreign', ' COS ERP DB Core', false]
   ] as const)('on the Project home, clears %s only when it is the app\'s own', async (_name, kind, suffix, cleared) => {
     const typed = '[[COS_CONTEXT:21006]]You are a coding agent working with the user.\n\nRoots: /project\n[[/COS_CONTEXT]]Compaction live test: reply with exactly PROJ-OK-1.';
     document.execCommand = (command: string, _ui?: boolean, value?: string) => {
