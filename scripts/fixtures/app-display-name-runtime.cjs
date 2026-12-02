@@ -19,6 +19,10 @@ app.whenReady().then(async () => {
   let state = base, stateReady = Promise.resolve(), stateRequested = () => {};
   const preload = path.join(root, 'out/preload/index.js');
   const channels = new Set([...fs.readFileSync(preload, 'utf8').matchAll(/\bcall\(\s*["']([^"']+)["']/g)].map(x => x[1]));
+  // The fork's typed database preload uses call<T>, which can be emitted with a
+  // different helper name. Supply the two startup replies explicitly; no real DB.
+  channels.add('database:getState');
+  channels.add('database:workspaceContextSet');
   const arrays = new Set(['log:get', 'projects:list', 'sessions:outbox', 'sessions:pausedHelpers', 'sessions:runningTools']);
   for (const channel of channels) ipcMain.handle(channel, async () => {
     let data = null;
@@ -27,6 +31,7 @@ app.whenReady().then(async () => {
     else if (channel === 'sessions:list') data = { sessions: [], total: 0, nextCursor: null, activeId: null, pressure: [], blocked: [] };
     else if (channel === 'swarm:get') data = { running: false, agents: [], pendingReports: 0 };
     else if (channel === 'chatModels:get') data = { state: 'unknown', models: [] };
+    else if (channel === 'database:getState') data = { settings: { connections: [] }, passwordStored: {}, secureStorage: { available: false, detail: null } };
     return { ok: true, data };
   });
   session.defaultSession.webRequest.onBeforeRequest((request, done) => done({ cancel: /^https?:/.test(request.url) }));
