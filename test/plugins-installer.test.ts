@@ -3,6 +3,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { zipSync, strToU8 } from 'fflate';
 import { extractBundle, resolveGithub, installSource } from '../src/main/plugins/installer.js';
+import { pluginCatalog } from '../src/main/plugins/catalog.js';
 import { makeTempDir, removeTempDir } from './helpers.js';
 let dir: string;
 beforeEach(async () => {
@@ -28,6 +29,20 @@ it('imports and validates a real MCPB ZIP with upstream schema tooling', async (
   );
   expect(await extractBundle(file, path.join(dir, 'extracted'))).toMatchObject({ name: 'fixture', version: '1.0.0' });
   expect(await fs.readFile(path.join(dir, 'extracted', 'server.js'), 'utf8')).toBe('console.log(1)');
+});
+
+it('ships REA as the reviewed pinned npm MCP recipe', () => {
+  const rea = pluginCatalog.find(entry => entry.id === 'rea');
+  expect(rea).toMatchObject({
+    source: { kind: 'npm', package: 'rea-agents', version: '6.5.0', args: ['mcp'] },
+    license: 'MIT',
+    defaultConfig: {
+      REA_MCP_INPUT_SCHEMA_PROFILE: 'compact',
+      REA_MCP_OUTPUT_SCHEMA_PROFILE: 'off',
+    },
+    defaultLongestCallSeconds: 600,
+  });
+  expect(resolveGithub({ kind: 'github', url: 'https://github.com/morluto/rea' })).toEqual(rea?.source);
 });
 it.each(['../escape', '/absolute', 'C:/drive', 'a\\escape', 'NUL.txt', 'trailing.'])(
   'rejects unsafe archive name %s before writing',

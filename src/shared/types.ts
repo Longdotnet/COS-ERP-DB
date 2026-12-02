@@ -3,6 +3,7 @@ import type { ReasoningEffort, RecordingStorageLimitGiB } from './session.js';
 import type { PluginRefreshStatus } from './plugin-refresh.js';
 import { WINDOWS_COMPUTER_READ_METHODS, WINDOWS_COMPUTER_INPUT_METHODS } from './windows-computer.js';
 import { BROWSER_READ_TOOLS, BROWSER_WRITE_TOOLS } from './browser-control.js';
+import { COS_ERP_DB_DESKTOP_TOOLS } from '../cos-erp-db/integration/desktop-surface.js';
 import type { CommandAllowlistSettings } from './command-allowlist.js';
 export type { CommandAllowlistSettings } from './command-allowlist.js';
 /** Types shared between the main process and the renderer. No runtime logic here. */
@@ -1022,7 +1023,9 @@ const CAPABILITY_TOOLS: Record<Capability, readonly string[]> = {
 
 /** Settings use the same Windows method lists as registration, with explicit host identity. */
 export function capabilityTools(capability: Capability, platform?: PlatformFamily): readonly string[] {
-  const browser = capability === 'screen' ? BROWSER_READ_TOOLS : capability === 'control' ? BROWSER_WRITE_TOOLS : [];
+  const browser = capability === 'screen'
+    ? [...BROWSER_READ_TOOLS, ...COS_ERP_DB_DESKTOP_TOOLS]
+    : capability === 'control' ? BROWSER_WRITE_TOOLS : [];
   if (!DESKTOP_CAPABILITIES.includes(capability)) return CAPABILITY_TOOLS[capability];
   if (platform === 'macos') return [...browser, ...CAPABILITY_TOOLS[capability]];
   if (platform !== 'windows') return browser;

@@ -5924,11 +5924,27 @@ calls is retained until those calls release it; explicit shutdown/uninstall clos
 clients too. Pending retry cancellations name their lifecycle reason in the activity log.
 Notifications from an unavailable connection cannot republish cached tools. A non-retryable
 failure from a concurrent call cancels any previously queued reconnect for that connection.
+Reviewed catalog recipes may supply non-secret `defaultConfig` and a
+`defaultLongestCallSeconds`. Installation merges recipe config first and the explicit install
+request second, validates the resulting config through the ordinary plaintext-secret guard, and
+then persists that exact merged value. The explicit per-installation call limit likewise wins over
+the recipe default. These defaults are recipe policy only; they add no new manager-side provider
+special case.
+Reviewed local recipes may also declare `inheritEnvironment` as a narrow allowlist of non-secret
+host variable names. Plugin startup still begins from the MCP SDK's minimal environment, then copies
+only those declared values when present; persisted per-installation config is applied afterward and
+therefore overrides an inherited value. Do not use this to forward the desktop process environment
+wholesale or to carry credentials.
 Each installation owns a typed `longestCallSeconds` outside its MCP server `config`: default 120,
 integer range 1–1800 (30 minutes maximum). Old or malformed stored values normalize to 120
 without deleting the installation. Plugin install/configure IPC rejects invalid input. Changing
 only this limit durably saves it without reconnecting, interrupting in-flight calls or changing
 the published tool schema; calls already dispatched retain their original deadline.
+Local stdio servers get up to 120 s to answer MCP initialize and 60 s total for tool discovery,
+with each local `tools/list` page bounded at 30 s; remote discovery keeps its 20 s total / 15 s
+per-page network budget. A request timeout is reported as initialization or tool-discovery failure
+instead of the SDK's ambiguous `Request timed out`, while the existing page/tool/schema bounds still
+apply.
 Every admitted `tools/call` uses that plugin's deadline for SDK `timeout` and `maxTotalTimeout`,
 with `onprogress` and `resetTimeoutOnProgress`. SDK 2.1.0 has a rolling timeout: it checks
 `maxTotalTimeout` only on progress, so an `AbortSignal.timeout` separately enforces the hard
@@ -5965,6 +5981,18 @@ Official npm Playwright defaults to upstream `PLAYWRIGHT_MCP_CODEGEN=none`; expl
 configuration takes precedence. Redaction covers recognizable credentials in results, recorded
 arguments and overflow assets; manager and dispatcher must not repeatedly sanitize the same body.
 
+The reviewed REA recipe pins `rea-agents@6.5.0` and launches its `mcp` stdio entrypoint. It uses
+`REA_MCP_INPUT_SCHEMA_PROFILE=compact` and `REA_MCP_OUTPUT_SCHEMA_PROFILE=off` by default, with a
+600-second local call limit. It also forwards only `GHIDRA_INSTALL_DIR` and `JAVA_HOME` from the
+host when present so an installed local Ghidra/JDK can be discovered without hard-coding machine
+paths into the recipe. On the checked package this retains all 207 tools while reducing the
+discovered catalog from about 3.09 MB to 214,803 bytes, below the Plugins publication bound; REA
+continues to validate canonical tool results server-side. REA owns its binary target, provider,
+Evidence/Unknown records and native-provider cleanup; CoS owns only the installed process,
+connection, publication and call deadline. The recommended `/reverse-engineer-anything` Skill is
+separate and opt-in through Skills; its CoS path never runs `rea setup`, because PluginManager is
+already the MCP client.
+
 The Plugins UI keeps an unconfigured setup card prominent and projects a compact setup row
 once saved tunnel identity or a live endpoint exists, including offline restarts. It persistently
 explains that ChatGPT must refresh its connector after installation/tool changes. Checking local
@@ -5974,6 +6002,8 @@ status cannot refresh ChatGPT's cached declarations.
 descriptions and input schemas, not app-version/instruction churn. Changes debounce for 20s.
 Initial detail-page hydration waits up to one minute, like post-refresh observation, before
 reporting an unreadable card; a slow load must not exhaust inspection attempts after 12 seconds.
+After a surface is published again, refresh waits 150s for the previous tunnel-client's
+approximately 128s route lease to expire; the 12s message route-settle hold is separate.
 Refresh targets the exact account-observed installed app id, durably claims before clicking,
 and completes only after observed declarations fully match. Automatic refresh is opt-in;
 unsupported/manual-required stays visible instead of opening more helper tabs.
@@ -6439,6 +6469,9 @@ Tunnel authentication failure requires a failed control-plane request and its ac
 fields before deciding; retry delays, counters, ordinary 400/503 responses, local MCP probes
 and optional Harpoon diagnostics cannot revoke the tunnel. A genuine rejection retires its
 process once and retains an explicit access error; ordinary network retry remains client-owned.
+Structured error fields retain their JSON text for classification. The explicit control-plane
+`poll transport failed (network_error)` diagnostic follows the existing outage confirmation and
+successful-poll recovery path; it never grants a process restart by itself.
 
 ### Native Desktop
 

@@ -130,7 +130,6 @@ function lineReader(onLine: (line: string) => void): (chunk: Buffer) => void {
   };
 }
 
-/** Only a rejected control-plane request can invalidate the tunnel credentials. */
 /** A log field as text: an object is spelled out, never "[object Object]". */
 export function tunnelEventText(value: unknown): string {
   if (value === null || value === undefined) return '';
@@ -139,6 +138,7 @@ export function tunnelEventText(value: unknown): string {
   return String(value as number | boolean | bigint);
 }
 
+/** Only a rejected control-plane request can invalidate the tunnel credentials. */
 function tunnelAuthRejected(message: string, error: string, statusCode?: unknown): boolean {
   const controlPlane = /^(?:poll failed(?:;\s*backing off)?|tunnel metadata fetch failed)$/i.test(message) ||
     /\bcontrolplane (?:client|responder):/i.test(error);
@@ -192,7 +192,8 @@ export function isUnreachableError(raw: string): boolean {
   const text = String(raw || '');
   // A bare Go timeout can come from the local MCP startup probe too. Only the tunnel
   // client's control-plane poll context is allowed to classify OpenAI as unreachable.
-  return CONTROL_PLANE_POLL.test(text) && UNREACHABLE_NETWORK.test(text);
+  return CONTROL_PLANE_POLL.test(text) && (UNREACHABLE_NETWORK.test(text) ||
+    /\bcontrolplane client: poll transport failed \(network_error\)/i.test(text));
 }
 
 /** Filter the optional channel's exact diagnostic, never an unrelated substring in a log. */

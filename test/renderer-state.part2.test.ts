@@ -1,5 +1,6 @@
 import { expect, it, vi } from 'vitest';
 import { BROWSER_READ_TOOLS, BROWSER_WRITE_TOOLS, fs, mountChat, path, settle, waitFor } from './renderer-state.harness.js';
+import { COS_ERP_DB_DESKTOP_TOOLS } from '../src/cos-erp-db/integration/desktop-surface.js';
 
 vi.mock('../src/renderer/workspace-terminal.js', () => ({ createWorkspaceTerminal: () => ({
   update: vi.fn(), show: vi.fn(), hide: vi.fn(), newTab: vi.fn(() => null),
@@ -194,12 +195,12 @@ it('shows the current host Desktop tools without rebuilding permission controls 
   const doc = mounted.window.document;
   const names = () => Array.from(doc.querySelectorAll('[data-group="desktop"] .tool-names code'), node => node.textContent);
   const control = doc.querySelector<HTMLInputElement>('[data-cap="control"]')!;
-  const windowsNames = [...BROWSER_READ_TOOLS, 'list_windows', 'get_window', 'list_apps', 'get_window_state', ...BROWSER_WRITE_TOOLS,
+  const windowsNames = [...BROWSER_READ_TOOLS, ...COS_ERP_DB_DESKTOP_TOOLS, 'list_windows', 'get_window', 'list_apps', 'get_window_state', ...BROWSER_WRITE_TOOLS,
     'launch_app', 'click', 'press_key', 'type_text', 'scroll', 'set_value', 'drag',
     'perform_secondary_action', 'activate_window', 'read_clipboard', 'write_clipboard', 'exec'];
   expect(names()).toEqual(windowsNames);
   mounted.push({ ...mounted.state, platform: { family: 'macos', name: 'macOS', desktopAutomation: true } });
-  expect(names()).toEqual([...BROWSER_READ_TOOLS, 'observe', ...BROWSER_WRITE_TOOLS, 'computer', 'exec']);
+  expect(names()).toEqual([...BROWSER_READ_TOOLS, ...COS_ERP_DB_DESKTOP_TOOLS, 'observe', ...BROWSER_WRITE_TOOLS, 'computer', 'exec']);
   expect(doc.querySelector('[data-cap="control"]')).toBe(control);
   mounted.push(mounted.state);
   expect(names()).toEqual(windowsNames);

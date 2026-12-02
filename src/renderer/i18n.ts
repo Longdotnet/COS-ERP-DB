@@ -15,7 +15,25 @@ export type Language = 'en' | 'es' | 'zh-CN' | 'zh-TW' | 'ja' | 'ko' | 'tr' | 'v
 const STORAGE_KEY = 'cos.ui.language';
 type Catalog = Readonly<Record<string, string>>;
 const catalogs: Readonly<Record<Exclude<Language, 'en'>, Catalog>> = { es, 'zh-CN': zhCN, 'zh-TW': zhTW, ja, ko, tr, vi, fr, 'pt-PT': ptPT, 'pt-BR': ptBR, de, ru };
-const sourceKeys = new Set(Object.values(catalogs).flatMap(catalog => Object.keys(catalog)));
+const CURRENT_BRAND = 'COS ERP DB';
+const LEGACY_BRAND = 'Chat On Steroids';
+const catalogKeys = Object.values(catalogs).flatMap(catalog => Object.keys(catalog));
+const sourceKeys = new Set([
+  ...catalogKeys,
+  ...catalogKeys.filter(key => key.includes(LEGACY_BRAND)).map(key => key.replaceAll(LEGACY_BRAND, CURRENT_BRAND))
+]);
+
+function legacyBrandKey(source: string): string | null {
+  return source.includes(CURRENT_BRAND) ? source.replaceAll(CURRENT_BRAND, LEGACY_BRAND) : null;
+}
+
+function currentBrandTranslation(value: string): string {
+  return value.replaceAll('Chat-On-Steroids', CURRENT_BRAND).replaceAll(LEGACY_BRAND, CURRENT_BRAND);
+}
+
+export function hasTranslationSource(source: string): boolean {
+  return sourceKeys.has(source.replace(/\s+/g, ' ').trim());
+}
 
 function parseLanguage(value: string | null | undefined): Language {
   return value === 'es' || value === 'zh-CN' || value === 'zh-TW' || value === 'ja' || value === 'ko' || value === 'tr' || value === 'vi' || value === 'fr' || value === 'pt-PT' || value === 'pt-BR' || value === 'de' || value === 'ru' ? value : 'en';
@@ -67,8 +85,11 @@ function fill(text: string, args: readonly unknown[]): string {
 export function t(source: string, args: readonly unknown[] = []): string {
   const catalog = language === 'en' ? undefined : catalogs[language];
   const key = catalog && Object.hasOwn(catalog, source) ? source : source.replace(/\s+/g, ' ').trim();
-  const translated = catalog && Object.hasOwn(catalog, key) ? catalog[key]! : source;
-  return fill(translated, args);
+  const legacyKey = legacyBrandKey(key);
+  const lookupKey = catalog && Object.hasOwn(catalog, key) ? key : catalog && legacyKey && Object.hasOwn(catalog, legacyKey) ? legacyKey : null;
+  const translated = lookupKey ? catalog![lookupKey]! : source;
+  const branded = lookupKey === legacyKey && legacyKey !== null ? currentBrandTranslation(translated) : translated;
+  return fill(branded, args);
 }
 
 const pluralRules = new Map<Language, Intl.PluralRules>();

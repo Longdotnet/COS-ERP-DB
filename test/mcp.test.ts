@@ -55,6 +55,7 @@ import { emptyEvidence, inFlightMcpRequests, noteExec, noteOutcome, runInCallCon
 import { observeRequestCorrelation, requestCorrelation } from '../src/main/session/correlation.js';
 import { WINDOWS_COMPUTER_METHODS, WINDOWS_COMPUTER_READ_METHODS } from '../src/shared/windows-computer.js';
 import { BROWSER_TOOLS, BROWSER_READ_TOOLS } from '../src/shared/browser-control.js';
+import { COS_ERP_DB_DESKTOP_TOOLS } from '../src/cos-erp-db/integration/desktop-surface.js';
 import { resetBlockedChatsForTests, setChatBlocked } from '../src/main/session/blocked-chats.js';
 import { resetTrustedChatsForTests, setChatTrusted } from '../src/main/session/trusted-chats.js';
 import {
@@ -1062,7 +1063,7 @@ describe('surface boundaries', () => {
   it('advertises exactly Desktop’s tools on Desktop, with nothing from Core', async () => {
     everything();
     const names = toolNames(await desktop('tools/list'));
-    expect(names).toEqual([...BROWSER_TOOLS, ...(IS_WINDOWS ? [...WINDOWS_COMPUTER_METHODS, 'read_clipboard', 'write_clipboard', 'exec'] : process.platform === 'darwin' ? ['computer', 'exec', 'observe'] : ['exec'])].sort());
+    expect(names).toEqual([...BROWSER_TOOLS, ...COS_ERP_DB_DESKTOP_TOOLS, ...(IS_WINDOWS ? [...WINDOWS_COMPUTER_METHODS, 'read_clipboard', 'write_clipboard', 'exec'] : process.platform === 'darwin' ? ['computer', 'exec', 'observe'] : ['exec'])].sort());
     for (const name of surfaceDefinition('core').tools.filter(name => name !== 'exec')) expect(names, name).not.toContain(name);
   });
 
@@ -1071,7 +1072,7 @@ describe('surface boundaries', () => {
     // snapshot, because ChatGPT caches these two connectors independently.
     ctx.readOnly = false;
     ctx.caps = withCaps({ search: true, screen: true });
-    expect(toolNames(await desktop('tools/list'))).toEqual([...BROWSER_READ_TOOLS, ...(IS_WINDOWS ? [...WINDOWS_COMPUTER_READ_METHODS, 'exec'] : process.platform === 'darwin' ? ['exec', 'observe'] : ['exec'])].sort());
+    expect(toolNames(await desktop('tools/list'))).toEqual([...BROWSER_READ_TOOLS, 'browser_files', ...(IS_WINDOWS ? [...WINDOWS_COMPUTER_READ_METHODS, 'exec'] : process.platform === 'darwin' ? ['exec', 'observe'] : ['exec'])].sort());
 
     // Before Core's first discovery the user enables command execution. Core should expose
     // both independently authorized capabilities regardless of what Desktop observed earlier.
@@ -1248,7 +1249,7 @@ describe('surface boundaries', () => {
 
     // COS keeps bounded find and local ERP knowledge beside shell execution, plus upstream user-step and usage tools.
     expect(coreTools).toHaveLength(IS_WINDOWS ? 17 : 16);
-    expect(desktopTools).toHaveLength(BROWSER_TOOLS.length + (IS_WINDOWS ? 16 : process.platform === 'darwin' ? 3 : 1));
+    expect(desktopTools).toHaveLength(BROWSER_TOOLS.length + COS_ERP_DB_DESKTOP_TOOLS.length + (IS_WINDOWS ? 16 : process.platform === 'darwin' ? 3 : 1));
 
     // And the size, which is what a discovery pull actually costs the model on every
     // conversation that touches the connector. The ceilings sit just above what the
@@ -1260,9 +1261,11 @@ describe('surface boundaries', () => {
     // knowledge and engineering are intentionally compact schemas: durable evidence/task state
     // removes repeated repo/doc/DB scans from later turns. Keep only measured headroom.
     // The COS ERP DB fork adds compact knowledge/engineering/database schemas to upstream Core.
-    // Current merged discovery is 26,593 bytes after upstream's two user-step tools; keep only modest measured headroom.
+    // Current merged Core discovery includes upstream's two user-step tools; keep only modest measured headroom.
     expect(coreBytes, `core tools/list is ${coreBytes} bytes`).toBeLessThan(IS_WINDOWS ? 28_000 : 26_800);
-    expect(desktopBytes, `desktop tools/list is ${desktopBytes} bytes`).toBeLessThan(IS_WINDOWS ? 24_000 : 24_500);
+    // The COS fork adds browser_files plus the browser_operator/web_automation schemas; measured
+    // Windows discovery is 28,914 bytes after the 2.1.52 merge, so retain only narrow headroom.
+    expect(desktopBytes, `desktop tools/list is ${desktopBytes} bytes`).toBeLessThan(IS_WINDOWS ? 29_200 : 29_500);
 
     // Per tool as well as per surface, so one schema cannot quietly eat the whole budget
     // while the total stays under it. `computer` is the largest by design: sixteen
@@ -1289,6 +1292,10 @@ describe('surface boundaries', () => {
       const budget =
         (BROWSER_TOOLS as readonly string[]).includes(tool.name)
           ? (tool.name === 'browser_action' ? 4_300 : 2_300)
+          : (COS_ERP_DB_DESKTOP_TOOLS as readonly string[]).includes(tool.name)
+          // Fork-owned Desktop tools are intentionally compact, but browser_operator carries its
+          // bounded orchestration action union. Current largest declaration is 1,248 bytes.
+          ? 1_500
           : IS_WINDOWS && desktopTools.includes(tool)
           // Largest Window2 method is click at 882 bytes; composition is 1458 bytes.
           ? (tool.name === 'exec' ? 1_500 : 950)
@@ -1808,7 +1815,7 @@ describe('desktop capabilities', () => {
   it('offers looking at the screen without offering control of it', async () => {
     ctx.caps = withCaps({ screen: true });
     const names = toolNames(await desktop('tools/list'));
-    expect(names).toEqual([...BROWSER_READ_TOOLS, ...(IS_WINDOWS ? [...WINDOWS_COMPUTER_READ_METHODS, 'exec'] : process.platform === 'darwin' ? ['exec', 'observe'] : ['exec'])].sort());
+    expect(names).toEqual([...BROWSER_READ_TOOLS, 'browser_files', ...(IS_WINDOWS ? [...WINDOWS_COMPUTER_READ_METHODS, 'exec'] : process.platform === 'darwin' ? ['exec', 'observe'] : ['exec'])].sort());
   });
 
   // Seeing the screen changes nothing, so it survives read-only mode; driving the
@@ -1822,7 +1829,7 @@ describe('desktop capabilities', () => {
     ctx.caps = effectiveCapabilities({ ...config, readOnly: true }, 'win32');
     expect(ctx.caps.screen).toBe(true);
     expect(ctx.caps.control).toBe(false);
-    expect(toolNames(await desktop('tools/list'))).toEqual([...BROWSER_READ_TOOLS, ...(IS_WINDOWS ? [...WINDOWS_COMPUTER_READ_METHODS, 'exec'] : process.platform === 'darwin' ? ['exec', 'observe'] : ['exec'])].sort());
+    expect(toolNames(await desktop('tools/list'))).toEqual([...BROWSER_READ_TOOLS, 'browser_files', ...(IS_WINDOWS ? [...WINDOWS_COMPUTER_READ_METHODS, 'exec'] : process.platform === 'darwin' ? ['exec', 'observe'] : ['exec'])].sort());
 
     ctx.readOnly = false;
     ctx.caps = effectiveCapabilities({ ...config, readOnly: false }, 'win32');

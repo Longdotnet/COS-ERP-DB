@@ -105,6 +105,24 @@ export function validateInputAttachments(attachments: InputAttachment[]): Promis
   staging = next.catch(() => undefined);
   return next;
 }
+
+/**
+ * Resolve one immutable staged attachment to its private local backing file.
+ *
+ * Callers must obtain the full metadata object from an already-authorized session/message
+ * record before calling this helper. An attachment id by itself is deliberately not enough:
+ * validate() compares the recorded metadata with the staging sidecar before this path is
+ * returned, so browser upload code can hand Chrome a file without exposing an arbitrary
+ * filesystem-path primitive to the model.
+ */
+export function resolveInputAttachmentFile(attachment: InputAttachment): Promise<string> {
+  const next = staging.then(async () => {
+    await validate([attachment]);
+    return fileFor(attachment.id);
+  });
+  staging = next.catch(() => undefined);
+  return next;
+}
 /** Resolve only validated staged membership, under the same lock as pruning. */
 export function normalizeInputAttachments(attachments: InputAttachment[]) {
   const next = staging.then(async () => {

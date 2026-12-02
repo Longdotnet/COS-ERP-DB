@@ -3009,14 +3009,39 @@ var CLF_DOM = (() => {
    * calls run there. Null until the app has said, which keeps the plain names. Every ask to the
    * page-world helper carries them, so it never judges traffic by names it was not told.
    */
+  const CONNECTOR_BRANDS = ['COS ERP DB', 'Chat On Steroids'];
   const PLAIN_CONNECTORS = ['COS ERP DB Core', 'COS ERP DB Desktop', 'COS ERP DB Plugins'];
-  const SUFFIXED_CONNECTOR = /^COS ERP DB (Core|Desktop|Plugins) \([\p{L}\p{N} ._-]{1,32}\)$/u;
+  const SUFFIXED_CONNECTOR = /^(COS ERP DB|Chat On Steroids) (Core|Desktop|Plugins) \([\p{L}\p{N} ._-]{1,32}\)$/u;
+  function connectorShape(name) {
+    if (typeof name !== 'string') return null;
+    for (const brand of CONNECTOR_BRANDS) {
+      for (const word of ['Core', 'Desktop', 'Plugins']) {
+        if (name === `${brand} ${word}`) return { brand, word, suffix: '' };
+      }
+    }
+    const match = SUFFIXED_CONNECTOR.exec(name);
+    if (!match) return null;
+    return { brand: match[1], word: match[2], suffix: name.slice((match[1] + ' ' + match[2]).length) };
+  }
+  function connectorBrandAlias(name) {
+    const shape = connectorShape(name);
+    if (!shape) return null;
+    const brand = shape.brand === 'COS ERP DB' ? 'Chat On Steroids' : 'COS ERP DB';
+    return `${brand} ${shape.word}${shape.suffix}`;
+  }
+  function sameConnectorAcrossBrands(left, right) {
+    const a = connectorShape(left), b = connectorShape(right);
+    return !!a && !!b && a.word === b.word && a.suffix === b.suffix;
+  }
   let ownConnectors = null;
+  let ownConnectorBrand = 'COS ERP DB';
   function setConnectorNames(names) {
     if (!names || typeof names !== 'object') return false;
     const list = [names.core, names.desktop, names.plugins];
     const words = ['Core', 'Desktop', 'Plugins'];
-    if (!list.every((name, at) => typeof name === 'string' && (name === PLAIN_CONNECTORS[at] || SUFFIXED_CONNECTOR.exec(name)?.[1] === words[at]))) return false;
+    const shapes = list.map(connectorShape);
+    if (shapes.some((shape, at) => !shape || shape.word !== words[at]) || new Set(shapes.map(shape => shape.brand)).size !== 1) return false;
+    ownConnectorBrand = shapes[0].brand;
     ownConnectors = list;
     return true;
   }
@@ -3038,7 +3063,9 @@ var CLF_DOM = (() => {
   const connectorApps = () => ownApps.map(app => ({ ...app }));
   /** Configured and learned names select one surface; renames never discard its proven IDs. */
   function provenAppsFor(connectorName) {
-    const at = connectorNames().indexOf(connectorName);
+    const configured = connectorNames();
+    let at = configured.indexOf(connectorName);
+    if (at < 0) at = configured.map(connectorBrandAlias).indexOf(connectorName);
     const surfaces = new Set(ownApps.filter(app => app.name === connectorName).map(app => app.surface));
     if (at >= 0) surfaces.add(['core', 'desktop', 'plugins'][at]);
     // A learned name can collide with another surface's learned or configured name.
@@ -3049,14 +3076,31 @@ var CLF_DOM = (() => {
   }
   /** This install's three names, or the plain ones while the app has not said. */
   const connectorNames = () => [...(ownConnectors || PLAIN_CONNECTORS)];
+  const knownConnectorName = name => {
+    const configured = connectorNames();
+    return configured.includes(name) || configured.map(connectorBrandAlias).includes(name);
+  };
   /** The Plugins connector of any computer: it only selects that connector's larger action limits. */
-  const pluginsConnectorName = (name) => name === PLAIN_CONNECTORS[2] || SUFFIXED_CONNECTOR.exec(typeof name === 'string' ? name : '')?.[1] === 'Plugins';
+  const pluginsConnectorName = (name) => connectorShape(name)?.word === 'Plugins';
   /** Multi-app Core enrollment: undefined means one/no proven ID; null means ambiguous. */
   function firstEnrollmentAppId(proven, connectorName) {
     if (proven.length <= 1) return undefined;
     const named = proven.filter(app => app.name === connectorName);
     if (named.length !== 1 || ownApps.filter(app => app.appId === named[0].appId).length !== 1) return null;
     return named[0].appId;
+  }
+  function ownConnectorToolLimit(snapshotName, requestedName, proven) {
+    const shape = connectorShape(snapshotName) || connectorShape(requestedName);
+    let surface = shape?.word;
+    if (!surface && proven?.length) {
+      const surfaces = new Set(proven.map(app => app.surface));
+      if (surfaces.size === 1) surface = { core: 'Core', desktop: 'Desktop', plugins: 'Plugins' }[[...surfaces][0]];
+    }
+    const brand = shape?.brand || ownConnectorBrand;
+    // Preserve the pre-fork provider contract for old Chat On Steroids connector names while
+    // retaining the fork's wider own-connector budget for COS ERP DB and renamed current apps.
+    if (brand === 'Chat On Steroids') return surface === 'Desktop' ? 33 : 17;
+    return 64;
   }
 
   /** Observed ChatGPT Plugins settings surface. Missing/ambiguous structure is not proof. */
@@ -3068,7 +3112,7 @@ var CLF_DOM = (() => {
     const surfaceAt = ['core', 'desktop', 'plugins'].indexOf(expectedSurface);
     const nativeRoute = !location.hash && /^\/settings\/plugins-settings\/plugin_(asdk_app_[a-zA-Z0-9_-]+)$/.exec(location.pathname);
     const nativeInspection = surfaceAt >= 0 && !!nativeRoute &&
-      (expectedAppId !== null || connectorNames()[surfaceAt] === connectorName);
+      (expectedAppId !== null || sameConnectorAcrossBrands(connectorNames()[surfaceAt], connectorName));
     if (proven === null && !expectedAppId && !nativeInspection) return null;
     const snapshot = await new Promise(resolve => {
       const nonce = crypto.randomUUID();
@@ -3091,8 +3135,9 @@ var CLF_DOM = (() => {
     const conflictingNativeIdentity = nativeInspection && ownApps.some(app => app.appId === snapshot?.appId && app.surface !== expectedSurface);
     const externalPlugins = tunnelInspection ? expectedSurface === 'plugins'
       : proven?.length ? proven.every(app => app.surface === 'plugins') : pluginsConnectorName(connectorName);
+    const toolLimit = externalPlugins ? 257 : ownConnectorToolLimit(snapshot?.connectorName, connectorName, proven);
     if (!snapshot || snapshot.appId !== route?.[1] || (!tunnelInspection && (conflictingNativeIdentity || (expectedAppId ? snapshot.appId !== expectedAppId : !ownSnapshot(snapshot, connectorName)))) ||
-        !Array.isArray(snapshot.tools) || (snapshot.tools.length < 1 && !externalPlugins) || snapshot.tools.length > (externalPlugins ? 257 : 64) || JSON.stringify(snapshot.tools).length > 300000 ||
+        !Array.isArray(snapshot.tools) || (snapshot.tools.length < 1 && !externalPlugins) || snapshot.tools.length > toolLimit || JSON.stringify(snapshot.tools).length > 300000 ||
         snapshot.tools.some(tool => !tool || typeof tool.name !== 'string' || !(externalPlugins ? /^[a-z0-9_.-]{1,64}$/i : /^[a-z][a-z0-9_]{0,79}$/).test(tool.name) || typeof tool.description !== 'string' || tool.inputSchema?.type !== 'object') ||
         new Set(snapshot.tools.map(tool => tool.name)).size !== snapshot.tools.length) return null;
     const buttons = [...document.querySelectorAll('button[data-clf-plugin-refresh]')].filter(button => button.getAttribute('data-clf-plugin-refresh') === snapshot.appId && button.getClientRects().length > 0);
@@ -3111,7 +3156,7 @@ var CLF_DOM = (() => {
     // installed list. Otherwise an unbound request could accept a different proven Core ID.
     const target = firstEnrollmentAppId(proven, connectorName);
     return target !== null && (target ? snapshot.appId === target : proven.length
-      ? proven.some(app => app.appId === snapshot.appId) : snapshot.connectorName === connectorName);
+      ? proven.some(app => app.appId === snapshot.appId) : sameConnectorAcrossBrands(snapshot.connectorName, connectorName));
   }
   function pluginInstalledButtons(connectorName, expectedAppId = null, expectedSurface = null, inspectTunnel = false) {
     // Native links name their exact App Id, even when a fresh provider rename has not reached
@@ -3121,7 +3166,7 @@ var CLF_DOM = (() => {
     let proven = provenAppsFor(connectorName);
     const nativeInspection = inspectTunnel && ['core', 'desktop', 'plugins'].includes(expectedSurface) &&
       location.pathname === '/settings/plugins-settings' && !location.hash &&
-      (expectedAppId !== null || connectorNames()[['core', 'desktop', 'plugins'].indexOf(expectedSurface)] === connectorName);
+      (expectedAppId !== null || sameConnectorAcrossBrands(connectorNames()[['core', 'desktop', 'plugins'].indexOf(expectedSurface)], connectorName));
     // Keep unambiguous proven-ID discovery through a provider rename. When aliases collide,
     // inspect only the configured-name row or durable exact ID instead. The destination's
     // tunnel still needs main's validation; none of these navigation choices grants Refresh.
@@ -3145,13 +3190,13 @@ var CLF_DOM = (() => {
     // proven App ID; only a previously enrolled exact ID can bypass this first-enrollment rule.
     const namedTargetId = expectedAppId === null ? firstEnrollmentAppId(proven, connectorName) : undefined;
     if (namedTargetId === null) return null;
-    const names = [connectorName, ...proven.map(app => app.name).filter(Boolean)];
+    const names = [connectorName, connectorBrandAlias(connectorName), ...proven.map(app => app.name).filter(Boolean)].filter(Boolean);
     const named = node => names.includes(text(node));
     return safe(() => {
       // The newer shell lists installed plugins on the /settings/plugins-settings page itself.
       if (location.pathname === '/settings/plugins-settings' && !location.hash) {
         const main = document.querySelector('main');
-        if (!main || (!nativeInspection && !proven.length && !connectorNames().includes(connectorName))) return null;
+        if (!main || (!nativeInspection && !proven.length && !knownConnectorName(connectorName))) return null;
         // Measured 2026-10-11: installed rows became links to exact management pages.
         // Catalog and external links cannot identify an installed connector.
         const installed = [...main.querySelectorAll('button,a[href]')].filter(button => button.isConnected && !button.closest(`${OWN_SURFACES}, ${TURN}`));

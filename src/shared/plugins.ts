@@ -42,6 +42,12 @@ export interface PluginCatalogEntry {
   license: string;
   instructions: string[];
   fields: PluginField[];
+  /** Reviewed non-secret environment/config defaults applied when this catalog recipe is installed. */
+  defaultConfig?: Record<string, string>;
+  /** Reviewed non-secret host environment names forwarded to the local plugin process when present. */
+  inheritEnvironment?: string[];
+  /** Reviewed per-call limit for this recipe when the installer does not supply an override. */
+  defaultLongestCallSeconds?: number;
   /** Representative tool names or documented action labels; live discovery determines actual tools. */
   tools?: string[];
 }

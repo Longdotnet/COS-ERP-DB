@@ -38,3 +38,11 @@ it('installs every recommended skill with its exact name and description (#561)'
     expect(installed.get(recommended.id)).toMatchObject({ name: recommended.name, description: recommended.description });
   }
 });
+
+it('ships REA routing guidance as an installable recommended skill', () => {
+  const rea = RECOMMENDED_SKILLS.find(skill => skill.id === 'reverse-engineer-anything');
+  expect(rea?.markdown).toContain('binary_session');
+  expect(rea?.markdown).toContain('inspect_managed_artifact');
+  expect(rea?.markdown).toContain('analyze_javascript_application');
+  expect(rea?.markdown).toContain('Do not run `rea setup`');
+});

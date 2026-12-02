@@ -379,8 +379,8 @@ function menuSeparator(): HTMLDivElement {
 function openMenu(view: PetView, x: number, y: number): void {
   menuTargetId = view.record.id;
   menu.replaceChildren(
-    menuButton('OpenAI → ClosedAI', target => { target.machine.startAction('openai'); }),
-    menuButton('Anthropic → trash', target => { target.machine.startAction('anthropic'); }),
+    menuButton('Heo hồng → Fưn 🏆', target => { target.machine.startAction('openai'); }),
+    menuButton('Heo đen → Long', target => { target.machine.startAction('anthropic'); }),
     menuButton('Reset position', target => { target.machine.reset(); persistPosition(target); paintView(target); }),
     menuSeparator(),
     menuButton('Hide pet', target => { api.hidePet(target.record.id); }),

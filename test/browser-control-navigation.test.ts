@@ -42,6 +42,20 @@ async function fixture(held: {tabId:number;owner:string}[] = []) {
 afterEach(()=>vi.useRealTimers());
 
 describe('browser creation and usable tab discovery',()=>{
+  it('waits on tab update events for an owned navigating tab without dispatching input',async()=>{
+    vi.useFakeTimers();
+    const {chrome,control,entries,command,browserId}=await fixture([{tabId:11,owner:'session:owner'}]);
+    entries.set(11,{id:11,url:'https://fixture.invalid/start',pendingUrl:'https://fixture.invalid/done',status:'loading'});
+    const result=control.execute(command('wait',{tabId:11,timeoutMs:1000}));
+    await vi.advanceTimersByTimeAsync(50);
+    entries.set(11,{id:11,url:'https://fixture.invalid/done',status:'complete',title:'Done'});
+    chrome.tabs.onUpdated.fire(11,{},entries.get(11));
+    expect(await result).toMatchObject({value:{tabId:`${browserId}:11`,url:'https://fixture.invalid/done',title:'Done',status:'complete',settled:true}});
+    expect(chrome.tabs.onUpdated.listeners.size).toBe(0);
+    expect(chrome.tabs.onRemoved.listeners.size).toBe(0);
+    expect(chrome.debugger.sendCommand).not.toHaveBeenCalled();
+  });
+
   it('opens the requested destination even if the debugger refuses, and reports the created tab once',async()=>{
     const {chrome,control,entries,command,browserId}=await fixture();
     chrome.debugger.attach.mockRejectedValueOnce(new Error('Another debugger is already attached'));

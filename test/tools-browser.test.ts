@@ -7,14 +7,16 @@ const state = vi.hoisted(() => ({
   caps: {screen:true,control:true}, unattributed:true,
   caller: null as null | {sessionId?:string;conversationId?:string;requestId?:string},
   proofs: new Map<string,{sessionId:string;conversationId:string}>(),
-  attachment:'current', blocked:false, execute:vi.fn(), image:vi.fn(async()=> 'image/jpeg'), log:vi.fn()
+  attachment:'current', blocked:false, execute:vi.fn(), image:vi.fn(async()=> 'image/jpeg'),
+  log:vi.fn(), events: [] as any[], resolveAttachment: vi.fn(async(_attachment:any)=> 'C:\\staged\\original.png')
 }));
 vi.mock('../src/main/config.js',()=>({getConfig:()=>({multiAgent:{allowUnattributedCalls:state.unattributed}}),effectiveCapabilities:()=>state.caps}));
 vi.mock('../src/main/mcp/call-context.js',()=>({currentCall:()=>({caller:state.caller})}));
 vi.mock('../src/main/mcp/kernel.js',()=>({fail:(text:string)=>({isError:true,content:[{type:'text',text}]}),failIdentity:(text:string)=>({isError:true,content:[{type:'text',text}]})}));
 vi.mock('../src/main/browser-control.js',()=>({browserControl:{execute:state.execute}}));
 vi.mock('../src/main/logger.js',()=>({logInfo:state.log}));
-vi.mock('../src/main/session/store.js',()=>({conversationAttachment:async()=>state.attachment}));
+vi.mock('../src/main/session/store.js',()=>({conversationAttachment:async()=>state.attachment,readEvents:async()=>state.events}));
+vi.mock('../src/cos-erp-db/browser-files/upload-alias.js',()=>({resolveBrowserUploadFile:(attachment:any)=>state.resolveAttachment(attachment)}));
 vi.mock('../src/main/session/correlation.js',()=>({requestCorrelation:(id:string)=>state.proofs.get(id) ?? null}));
 vi.mock('../src/main/session/blocked-chats.js',()=>({isChatBlocked:()=>state.blocked}));
 vi.mock('../src/main/session/continuation.js',()=>({compactingConversation:()=>false}));
@@ -34,7 +36,8 @@ const tabId='11111111-1111-4111-8111-111111111111:12';
 const pageId='22222222-2222-4222-8222-222222222222';
 beforeEach(()=>{
   state.caps={screen:true,control:true};state.unattributed=true;state.caller=null;state.attachment='current';state.blocked=false;
-  state.execute.mockReset().mockResolvedValue({value:{ok:true}});state.image.mockClear();state.log.mockClear();
+  state.execute.mockReset().mockResolvedValue({value:{ok:true}});state.image.mockClear();
+  state.log.mockClear();state.events=[];state.resolveAttachment.mockClear();
   state.proofs.clear();
 });
 
@@ -87,12 +90,16 @@ describe('Desktop browser invocation boundary',()=>{
     expect(schema.safeParse({tabId,format:'dom',maxChars:24001}).success).toBe(false);
   });
 
-  it('applies live input policy to new/close even though tabs also has read operations',async()=>{
+  it('applies live input policy to new/watch/close even though tabs also has read operations',async()=>{
     const reg=registrar();state.caps.control=false;
     expect((await reg.call('browser_tabs',{action:'list'})).isError).not.toBe(true);
+    expect((await reg.call('browser_tabs',{action:'wait',tabId})).isError).not.toBe(true);
     expect((await reg.call('browser_tabs',{action:'new'})).isError).toBe(true);
+    expect((await reg.call('browser_tabs',{action:'watch',tabId})).isError).toBe(true);
     expect((await reg.call('browser_tabs',{action:'close',tabId})).isError).toBe(true);
-    expect(state.execute).toHaveBeenCalledTimes(1);
+    expect((await reg.call('browser_find',{tabId,pageId,name:'Email'})).isError).not.toBe(true);
+    expect((await reg.call('browser_fill_form',{tabId,pageId,fields:[{action:'fill',ref:'r',text:'x'}]})).isError).toBe(true);
+    expect(state.execute).toHaveBeenCalledTimes(3);
     expect(reg.tools.get('browser_tabs')!.annotations.idempotentHint).toBe(false);
   });
   it('keeps unattributed permission explicit and checks it again at dispatch',async()=>{
@@ -139,6 +146,31 @@ describe('Desktop browser invocation boundary',()=>{
     expect(schema.safeParse({tabId,pageId,action:'key',key:'w',holdMs:300}).success).toBe(true);
     expect(schema.safeParse({tabId,pageId,action:'key',key:'w',holdMs:2001}).success).toBe(false);
     expect(schema.safeParse({tabId,pageId,action:'click',ref:'r',holdMs:300}).success).toBe(false);
+    expect(schema.safeParse({tabId,pageId,action:'upload',ref:'r',fileRefs:['C:\\secret.txt']}).success).toBe(false);
+    expect(schema.safeParse({tabId,pageId,action:'upload',ref:'r',fileRefs:['attachment:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa']}).success).toBe(true);
+    const find=registrar().tools.get('browser_find')!.schema;
+    expect(find.safeParse({tabId,pageId,name:'Email',role:'textbox',waitFor:'present',timeoutMs:500}).success).toBe(true);
+    expect(find.safeParse({tabId,pageId,name:'Email',timeoutMs:5001}).success).toBe(false);
+    const form=registrar().tools.get('browser_fill_form')!.schema;
+    expect(form.safeParse({tabId,pageId,fields:[{action:'fill',ref:'a',text:'one'},{action:'select',ref:'b',values:['team']}]}).success).toBe(true);
+    expect(form.safeParse({tabId,pageId,fields:[]}).success).toBe(false);
+  });
+  it('resolves only same-session attachment fileRefs and never forwards the model-visible ref as a filesystem path',async()=>{
+    const id='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    state.caller={sessionId:'session-a',conversationId:'chat-a'};
+    state.events=[{kind:'user_message',attachments:[{id,name:'screen.png',size:123,mimeType:'image/png'}]}];
+    const reg=registrar();
+    const result=await reg.call('browser_action',{tabId,pageId,action:'upload',ref:'r',fileRefs:[`attachment:${id}`]});
+    expect(result.isError).not.toBe(true);
+    expect(state.resolveAttachment).toHaveBeenCalledWith(expect.objectContaining({id,name:'screen.png'}));
+    expect(state.execute.mock.calls[0]![1]).toMatchObject({action:'upload',ref:'r',files:['C:\\staged\\original.png']});
+    expect(state.execute.mock.calls[0]![1]).not.toHaveProperty('fileRefs');
+
+    state.execute.mockClear();
+    const denied=await reg.call('browser_action',{tabId,pageId,action:'upload',ref:'r',fileRefs:['attachment:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb']});
+    expect(denied.isError).toBe(true);
+    expect(denied.content[0].text).toContain('FILE_REF_UNAUTHORIZED');
+    expect(state.execute).not.toHaveBeenCalled();
   });
   it('returns screenshots once as native image blocks after invoking the pixel validator',async()=>{
     const data=Buffer.from('fixture bytes').toString('base64');

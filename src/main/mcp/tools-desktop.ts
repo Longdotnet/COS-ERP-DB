@@ -6,9 +6,11 @@ import { registerBrowserTools } from './tools-browser.js';
 import { desktopAutomationSupported } from '../platform.js';
 import { guardDesktopTools } from './desktop-caller.js';
 import { registerLinuxDesktopTools } from './tools-desktop-linux.js';
+import { registerCosErpDbDesktopTools } from '../../cos-erp-db/integration/desktop-tools.js';
 
 export function registerDesktopTools(reg: SurfaceRegistrar): void {
   registerBrowserTools(reg);
+  registerCosErpDbDesktopTools(reg);
   if (process.platform === 'linux') registerLinuxDesktopTools(guardDesktopTools(reg));
   if (desktopAutomationSupported()) {
     // The browser tools keep their own identity rules; screen, mouse and keyboard need a known chat.

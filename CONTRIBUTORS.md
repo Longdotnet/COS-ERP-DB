@@ -226,6 +226,12 @@ This is a growing attribution record, not a complete list of everyone who has he
 
 ## Preserving credit
 
+The October 16 COS ERP DB tunnel repair narrowly adapts [@Maximapple](https://github.com/Maximapple)'s
+[refresh lease grace](https://github.com/totec448-spec/chat-on-steroids/commit/cb43935642545335ca34638d8439fb8b92890c49)
+and [structured tunnel error parsing](https://github.com/totec448-spec/chat-on-steroids/commit/605b029f37dbe5e2c8c9825b507791e39018891c).
+Only those tunnel-related portions are incorporated, with local regression coverage.
+Credit trailer for a future authorized commit: `Co-authored-by: Maxim <5410641+Maximapple@users.noreply.github.com>`.
+
 Keep original authorship when merging a contribution. When adapting or consolidating contributed work, name the original author and PR, and preserve appropriate `Co-authored-by` trailers using the contributor's public GitHub noreply identity. Reports and review deserve explicit acknowledgment without inventing code authorship. See [CONTRIBUTING.md](CONTRIBUTING.md#credit-and-attribution).
 
 The September 2026 attribution correction adds a new public record and retroactive co-author credit for incorporated work. It does not rewrite released commits or imply that contributors authored the correction's prose. GitHub's automatic contributor displays are separate from this maintained record.

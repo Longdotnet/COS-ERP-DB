@@ -22,12 +22,17 @@ export function browserPage(operation, args) {
   const fail = message => { throw new Error(message); };
   const visible = (element, subtree = false) => {
     const style = getComputedStyle(element);
-    return !element.closest('[inert]') && style.display !== 'none' && style.visibility !== 'hidden' &&
-      (element.getClientRects().length > 0 || subtree && style.display === 'contents');
+    if (element.closest('[inert]') || style.display === 'none' || style.contentVisibility === 'hidden') return false;
+    // CSS visibility is inherited but descendants may explicitly restore visibility:visible.
+    // Therefore a hidden ancestor cannot prune traversal of its whole subtree. It only makes
+    // that node itself non-visible. display:none/inert/content-visibility:hidden remain safe
+    // subtree-pruning boundaries because descendants cannot paint through them.
+    if (!subtree && style.visibility === 'hidden') return false;
+    return subtree || element.getClientRects().length > 0;
   };
-  const resolve = ref => {
+  const resolve = (ref, allowHidden = false) => {
     const element = state.refs.get(ref);
-    if (!element?.isConnected || !visible(element)) fail('BROWSER_REF_STALE: snapshot again; the element is gone or hidden.');
+    if (!element?.isConnected || (!allowHidden && !visible(element))) fail('BROWSER_REF_STALE: snapshot again; the element is gone or hidden.');
     if (element.matches(':disabled,[aria-disabled="true"]')) fail('BROWSER_ELEMENT_DISABLED');
     return element;
   };
@@ -38,6 +43,14 @@ export function browserPage(operation, args) {
       (element.labels ? Array.from(element.labels).slice(0, 5).map(node => textOf(node, true)).join(' ') : '') ||
       element.getAttribute('alt') || element.getAttribute('title') || element.getAttribute('placeholder') ||
       (element.tagName === 'INPUT' && ['button','submit','reset'].includes(element.type) ? element.value : '') || textOf(element));
+  };
+  const implicitRole = { A: 'link', BUTTON: 'button', TEXTAREA: 'textbox', SELECT: 'combobox', CANVAS: 'canvas', IMG: 'img', H1: 'heading', H2: 'heading', H3: 'heading', H4: 'heading', SUMMARY: 'button' };
+  const roleOf = node => {
+    let role = compact(node.getAttribute('role'), 50) || implicitRole[node.tagName];
+    if (node.tagName === 'INPUT' && !role) role = ({ checkbox: 'checkbox', radio: 'radio', range: 'slider', button: 'button', submit: 'button', file: 'file' })[node.type] || 'textbox';
+    const editingHost = node.isContentEditable && !node.parentElement?.isContentEditable;
+    if (!role && (editingHost || node.tabIndex >= 0 || node.hasAttribute('onclick'))) role = editingHost ? 'textbox' : 'interactive';
+    return role || '';
   };
 
   if (operation === 'overlay') {
@@ -69,6 +82,7 @@ export function browserPage(operation, args) {
     // An explicit new snapshot replaces refs, preventing ref reuse after node replacement.
     state.refs.clear();
     const lines = []; let chars = 0, visited = 0, emitted = 0, elements = 0, truncated = false;
+    const preEmitted = new Set();
     const append = line => {
       if (emitted >= args.maxNodes || chars + line.length + 1 > args.maxChars) { truncated = true; return false; }
       lines.push(line); chars += line.length + 1; emitted++; return true;
@@ -91,7 +105,20 @@ export function browserPage(operation, args) {
       const css = ['display','visibility','position','overflow','pointer-events','opacity'].map(name=>`${name}=${compact(style.getPropertyValue(name),80)}`).join(' ');
       return `<${node.tagName.toLowerCase()}${attributes.length?' '+attributes.join(' '):''}> rect=${JSON.stringify(box)} ${css}`;
     };
-    const implicit = { A: 'link', BUTTON: 'button', TEXTAREA: 'textbox', SELECT: 'combobox', CANVAS: 'canvas', IMG: 'img', H1: 'heading', H2: 'heading', H3: 'heading', H4: 'heading', SUMMARY: 'button' };
+    if (args.includeFileInputs) {
+      const files = document.querySelectorAll('input[type="file"]');
+      for (let i = 0; i < Math.min(files.length, 50); i++) {
+        const node = files[i];
+        const name = label(node) || compact(node.getAttribute('name') || node.id || 'File upload');
+        const id = !inspection ? `${args.pageId}:${args.frameId}:e${++state.next}` : null;
+        const flags = [visible(node) ? '' : 'hidden', node.multiple ? 'multiple' : '', node.accept ? `accept=${JSON.stringify(compact(node.accept,300))}` : ''].filter(Boolean);
+        const line = `${id ? `[${id}] ` : ''}file ${JSON.stringify(name)}${flags.length ? ` (${flags.join(', ')})` : ''}`;
+        if (!append(line)) break;
+        elements++; preEmitted.add(node);
+        if (id) state.refs.set(id,node);
+      }
+      if (files.length > 50) truncated = true;
+    }
     const stack = [{ node: root, depth: 0, namedParent: false }];
     while (stack.length) {
       if (++visited > 15000 || emitted >= args.maxNodes || chars >= args.maxChars) { truncated = true; break; }
@@ -107,10 +134,9 @@ export function browserPage(operation, args) {
       }
       if (node.nodeType !== Node.ELEMENT_NODE || node === state.overlay ||
           ['SCRIPT','STYLE','NOSCRIPT','TEMPLATE','HEAD'].includes(node.tagName) || !visible(node, true)) continue;
-      let role = compact(node.getAttribute('role'), 50) || implicit[node.tagName];
-      if (node.tagName === 'INPUT') role = ({ checkbox: 'checkbox', radio: 'radio', range: 'slider', button: 'button', submit: 'button' })[node.type] || 'textbox';
+      if (preEmitted.has(node)) continue;
+      let role = roleOf(node);
       const editingHost = node.isContentEditable && !node.parentElement?.isContentEditable;
-      if (!role && (editingHost || node.tabIndex >= 0 || node.hasAttribute('onclick'))) role = editingHost ? 'textbox' : 'interactive';
       const named = role && ['button','link','textbox','checkbox','radio','combobox','slider','img','heading','interactive'].includes(role);
       let name = '';
       if (role || dom) {
@@ -164,7 +190,65 @@ export function browserPage(operation, args) {
       text: lines.join('\n'), truncated, visited, elements, refs: [...state.refs.keys()] };
   }
 
-  const element = resolve(args.ref);
+  if (operation === 'find') {
+    const wantedRole = compact(args.role, 50).toLocaleLowerCase();
+    const wantedName = compact(args.name, 500).toLocaleLowerCase();
+    const exact = args.match !== 'contains';
+    const limit = Math.max(1, Math.min(20, Number(args.limit) || 5));
+    const waitFor = args.waitFor === 'absent' ? 'absent' : 'present';
+    const timeoutMs = Math.max(0, Math.min(5000, Number(args.timeoutMs) || 0));
+    const scan = () => {
+      state.refs.clear();
+      const matches = []; let visited = 0, truncated = false;
+      const nodes = document.querySelectorAll('*');
+      for (const node of nodes) {
+        if (++visited > 15000) { truncated = true; break; }
+        if (node === state.overlay || ['SCRIPT','STYLE','NOSCRIPT','TEMPLATE','HEAD'].includes(node.tagName)) continue;
+        const hiddenFile = args.includeFileInputs && node.matches('input[type="file"]');
+        if (!hiddenFile && !visible(node)) continue;
+        const role = roleOf(node);
+        if (!role || wantedRole && role.toLocaleLowerCase() !== wantedRole) continue;
+        const name = label(node) || (hiddenFile ? compact(node.getAttribute('name') || node.id || 'File upload') : '');
+        const normalized = name.toLocaleLowerCase();
+        if (exact ? normalized !== wantedName : !normalized.includes(wantedName)) continue;
+        const context = [];
+        let parent = node.parentElement, hops = 0;
+        while (parent && context.length < 4 && hops++ < 12) {
+          const parentRole = roleOf(parent), parentName = parentRole ? label(parent) : compact(parent.getAttribute('aria-label') || parent.getAttribute('title') || '');
+          const line = compact(`${parentRole || parent.tagName.toLowerCase()} ${parentName}`, 180);
+          if (line && !context.includes(line) && parentName !== name) context.unshift(line);
+          parent = parent.parentElement;
+        }
+        const ref = `${args.pageId}:${args.frameId}:e${++state.next}`;
+        state.refs.set(ref, node);
+        matches.push({ ref, role, name, context,
+          disabled: node.matches(':disabled,[aria-disabled="true"]'),
+          checked: typeof node.checked === 'boolean' ? node.checked : undefined,
+          value: ['INPUT','TEXTAREA','SELECT'].includes(node.tagName) && node.type !== 'password' ? compact(node.value, 200) : undefined });
+        if (matches.length >= limit) { if (nodes.length > visited) truncated = true; break; }
+      }
+      return { found: matches.length > 0, matches, visited, truncated };
+    };
+    const done = result => waitFor === 'present' ? result.found : !result.found;
+    const first = scan();
+    if (done(first) || !timeoutMs) return { ...first, waitedMs: 0, timedOut: !done(first) };
+    return new Promise(resolve => {
+      const started = Date.now(); let finished = false;
+      const finish = result => {
+        if (finished) return; finished = true; observer.disconnect(); clearTimeout(timer);
+        resolve({ ...result, waitedMs: Date.now() - started, timedOut: !done(result) });
+      };
+      const observer = new MutationObserver(() => { const current = scan(); if (done(current)) finish(current); });
+      const timer = setTimeout(() => finish(scan()), timeoutMs);
+      observer.observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true });
+    });
+  }
+
+  const element = resolve(args.ref, operation === 'fileInput');
+  if (operation === 'fileInput') {
+    if (!element.matches('input[type="file"]')) fail('BROWSER_NOT_FILE_INPUT');
+    return { multiple: !!element.multiple, accept: compact(element.accept, 300) };
+  }
   if (operation === 'point') {
     const before = element.getBoundingClientRect();
     if (!args.noScroll && (before.left < 0 || before.top < 0 || before.right > innerWidth || before.bottom > innerHeight)) element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });

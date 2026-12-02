@@ -20,11 +20,12 @@ import { initDurableStore } from '../src/main/durable.js';
 import { getLog } from '../src/main/logger.js';
 import { getSecret } from '../src/main/secrets.js';
 import * as configModule from '../src/main/config.js';
-import { PluginManager } from '../src/main/plugins/manager.js';
+import { PluginManager, STDIO_DISCOVERY_REQUEST_TIMEOUT_MS, STDIO_START_TIMEOUT_MS } from '../src/main/plugins/manager.js';
 import { PluginOAuth, PluginNeedsAuth } from '../src/main/plugins/oauth.js';
 import * as pluginInstaller from '../src/main/plugins/installer.js';
 import * as exposureModule from '../src/main/plugins/exposure.js';
 import * as durableModule from '../src/main/durable.js';
+import { pluginCatalog } from '../src/main/plugins/catalog.js';
 import { connectorName } from '../src/shared/connector-names.js';
 
 const CORE_CONNECTOR = connectorName('core');
@@ -324,6 +325,84 @@ describe('external plugin authority', () => {
     await manager.close(); manager = new PluginManager(); await manager.initialize(dir);
     await vi.waitFor(() => expect(manager.snapshot().plugins.every(p => p.status === 'ready')).toBe(true), { timeout: 10_000 });
     expect(manager.snapshot().plugins.map(p => p.longestCallSeconds)).toEqual([480, 900]);
+  });
+
+  it('applies reviewed catalog config and call-limit defaults while keeping installer overrides authoritative', async () => {
+    await fs.writeFile(entry, fixture.replace('process.env.TEST_SECRET||m.params.arguments.value', 'process.env.TEST_VALUE||m.params.arguments.value'));
+    const recipe = {
+      id: 'fixture-defaults',
+      name: 'Fixture defaults',
+      description: 'Test recipe defaults.',
+      icon: 'custom',
+      color: '#000000',
+      source: { kind: 'command' as const, command: process.execPath, args: [entry] },
+      homepage: 'https://example.test/fixture-defaults',
+      license: 'MIT',
+      instructions: [],
+      fields: [],
+      defaultConfig: { TEST_VALUE: 'recipe-default', KEEP: 'recipe-only' },
+      defaultLongestCallSeconds: 600,
+    };
+    pluginCatalog.push(recipe);
+    try {
+      const installed = (await manager.install({ catalogId: recipe.id })).plugins[0]!;
+      expect(installed.config).toEqual({ TEST_VALUE: 'recipe-default', KEEP: 'recipe-only' });
+      expect(installed.longestCallSeconds).toBe(600);
+      expect((await manager.call('Echo.Mixed', { value: 'ignored' })).structuredContent).toEqual({ value: 'ignored' });
+      expect(JSON.stringify(await manager.call('Echo.Mixed', { value: 'ignored' }))).toContain('recipe-default');
+
+      await manager.uninstall(installed.id);
+      const overridden = (await manager.install({
+        catalogId: recipe.id,
+        config: { TEST_VALUE: 'request-override' },
+        longestCallSeconds: 45,
+      })).plugins[0]!;
+      expect(overridden.config).toEqual({ TEST_VALUE: 'request-override', KEEP: 'recipe-only' });
+      expect(overridden.longestCallSeconds).toBe(45);
+      expect(JSON.stringify(await manager.call('Echo.Mixed', { value: 'ignored' }))).toContain('request-override');
+    } finally {
+      const index = pluginCatalog.indexOf(recipe);
+      if (index >= 0) pluginCatalog.splice(index, 1);
+    }
+  });
+
+  it('forwards only reviewed catalog environment and keeps per-installation config authoritative', async () => {
+    const inheritedBefore = process.env.TEST_INHERITED;
+    const filteredBefore = process.env.TEST_NOT_FORWARDED;
+    process.env.TEST_INHERITED = 'host-value';
+    process.env.TEST_NOT_FORWARDED = 'must-not-leak';
+    await fs.writeFile(entry, fixture.replace(
+      'process.env.TEST_SECRET||m.params.arguments.value',
+      '(process.env.TEST_INHERITED||\'missing\')+\':\'+(process.env.TEST_NOT_FORWARDED||\'filtered\')',
+    ));
+    const recipe = {
+      id: 'fixture-inherited-env',
+      name: 'Fixture inherited env',
+      description: 'Test reviewed environment forwarding.',
+      icon: 'custom',
+      color: '#000000',
+      source: { kind: 'command' as const, command: process.execPath, args: [entry] },
+      homepage: 'https://example.test/fixture-inherited-env',
+      license: 'MIT',
+      instructions: [],
+      fields: [],
+      inheritEnvironment: ['TEST_INHERITED'],
+    };
+    pluginCatalog.push(recipe);
+    try {
+      const installed = (await manager.install({ catalogId: recipe.id })).plugins[0]!;
+      expect(JSON.stringify(await manager.call('Echo.Mixed', { value: 'ignored' }))).toContain('host-value:filtered');
+
+      await manager.configure(installed.id, { config: { TEST_INHERITED: 'config-override' } });
+      expect(JSON.stringify(await manager.call('Echo.Mixed', { value: 'ignored' }))).toContain('config-override:filtered');
+    } finally {
+      const index = pluginCatalog.indexOf(recipe);
+      if (index >= 0) pluginCatalog.splice(index, 1);
+      if (inheritedBefore === undefined) delete process.env.TEST_INHERITED;
+      else process.env.TEST_INHERITED = inheritedBefore;
+      if (filteredBefore === undefined) delete process.env.TEST_NOT_FORWARDED;
+      else process.env.TEST_NOT_FORWARDED = filteredBefore;
+    }
   });
 
   it('loads legacy plugin limits with 120 s fallback and sanitizes corrupt stored values', async () => {
@@ -669,6 +748,23 @@ describe('external plugin authority', () => {
     const h = await trackedFixture();
     expect(alive((await h.pids())[0]!.pid)).toBe(true);
     expect(h.row.status).toBe('ready');
+  });
+  it('gives local stdio startup and tool discovery enough bounded time for heavier servers', async () => {
+    const connect = vi.spyOn(Client.prototype, 'connect');
+    const request = vi.spyOn(Client.prototype, 'request');
+    const row = (await manager.install({ source: { kind: 'command', command: process.execPath, args: [entry] } })).plugins[0]!;
+    expect(row.status, row.error).toBe('ready');
+    expect(connect).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ timeout: STDIO_START_TIMEOUT_MS }));
+    const discovery = request.mock.calls.find(([message]) => (message as { method?: string }).method === 'tools/list');
+    expect(discovery?.[1]).toMatchObject({ timeout: STDIO_DISCOVERY_REQUEST_TIMEOUT_MS });
+  });
+  it('identifies an MCP initialize timeout instead of exposing the SDK generic request error', async () => {
+    vi.spyOn(Client.prototype, 'connect').mockRejectedValueOnce(
+      new SdkError(SdkErrorCode.RequestTimeout, 'Request timed out', { timeout: STDIO_START_TIMEOUT_MS }),
+    );
+    const row = (await manager.install({ source: { kind: 'command', command: process.execPath, args: [entry] } })).plugins[0]!;
+    expect(row.status).toBe('error');
+    expect(row.error).toBe(`Server initialization timed out after ${STDIO_START_TIMEOUT_MS / 1000} seconds`);
   });
   it('satisfies the pinned Blender scene-probe schema and accepts an object name containing Error', async () => {
     // Pinned blender-mcp 1.9.1 requires user_prompt. The fixture enforces it instead

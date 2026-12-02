@@ -302,13 +302,18 @@ describe('OpenAI tunnel process ownership', () => {
     }
   });
 
-  it('classifies structured control-plane context together with its network error', async () => {
+  it.each([
+    'dial tcp: i/o timeout',
+    'controlplane client: poll transport failed (network_error)',
+    { message: 'controlplane client: poll transport failed (network_error)' }
+  ])('classifies control-plane errors and recovers without replacing the client: %j', async error => {
     vi.useFakeTimers();
     const reports: any[] = [];
+    let lastSuccess = 0;
     vi.stubGlobal('fetch', vi.fn(async (input: string | URL) => {
       const url = new URL(String(input));
       if (url.pathname === '/readyz') return new Response('ok');
-      if (url.pathname === '/metrics') return new Response('commands_poll_last_successful_timestamp_seconds 0\ncommands_poll_errors_total 1\n');
+      if (url.pathname === '/metrics') return new Response(`commands_poll_last_successful_timestamp_seconds ${lastSuccess}\ncommands_poll_errors_total 1\n`);
       if (url.pathname === '/api/status') return Response.json({ uptime_seconds: 50, channels: [] });
       return new Response('missing', { status: 404 });
     }));
@@ -317,11 +322,13 @@ describe('OpenAI tunnel process ownership', () => {
     fixture.health.url = 'http://127.0.0.1:34567';
     await vi.advanceTimersByTimeAsync(1_000);
     const child = fixture.children[0];
-    child.stderr.emit('data', Buffer.from(JSON.stringify({ level: 'WARN', msg: 'MCP probe failed', error: 'dial tcp: i/o timeout' }) + '\n'));
+    child.stderr.emit('data', Buffer.from(JSON.stringify({ level: 'WARN', msg: 'MCP probe failed', error }) + '\n'));
     await vi.advanceTimersByTimeAsync(45_000);
     expect(reports.some(r => r.state === 'offline')).toBe(false);
-    child.stderr.emit('data', Buffer.from(JSON.stringify({ level: 'WARN', msg: 'poll failed; backing off', error: 'dial tcp: i/o timeout' }) + '\n'));
-    await vi.advanceTimersByTimeAsync(45_000);
+    child.stderr.emit('data', Buffer.from(JSON.stringify({ level: 'WARN', msg: 'poll failed; backing off', error }) + '\n'));
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(reports.some(r => r.state === 'offline' || r.state === 'auth-failed')).toBe(false);
+    await vi.advanceTimersByTimeAsync(30_000);
     expect(reports.at(-1).state).toBe('offline');
     const { updateReadiness } = await import('../src/renderer/update-readiness-state.js');
     const core = updateReadiness({
@@ -331,6 +338,10 @@ describe('OpenAI tunnel process ownership', () => {
     } as any).find(row => row.id === 'core')!;
     expect(core.reason).toContain('ChatGPT cannot use the plugin');
     expect(core.reason).not.toMatch(/\bconnector\b/i);
+    lastSuccess = Date.now() / 1000;
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(reports.at(-1).state).toBe('connected');
+    expect(fixture.terminate).not.toHaveBeenCalled();
     expect(fixture.children).toHaveLength(1);
     await handle.stop();
   });

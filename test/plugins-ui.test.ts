@@ -103,7 +103,7 @@ it('keeps the longest-call limit independent per plugin and reconnects when othe
   document.querySelector<HTMLInputElement>('#pluginDialog .plugin-field input')!.value = 'Renamed plugin';
   [...document.querySelectorAll<HTMLButtonElement>('#pluginDialog button')].find(node => node.textContent === 'Save')!.click(); await tick();
   expect(api.pluginsConfigure).toHaveBeenLastCalledWith('one', expect.objectContaining({ name: 'Renamed plugin', longestCallSeconds: 40 }));
-  expect(document.querySelector('.toast')!.textContent).toContain('Refresh Chat On Steroids Plugins in ChatGPT');
+  expect(document.querySelector('.toast')!.textContent).toContain('Refresh the COS ERP DB Plugins connector in ChatGPT');
 });
 
 it('recognizes cleared configuration values and additional JSON keys as reconnecting changes', async () => {
@@ -136,7 +136,7 @@ it('sends the full patch for a new empty config key and changed longest-call lim
     config: { REGION: 'eu', HTTP_PROXY: '' },
     longestCallSeconds: 45,
   }));
-  expect(document.querySelector('.toast')!.textContent).toContain('Refresh Chat On Steroids Plugins in ChatGPT');
+  expect(document.querySelector('.toast')!.textContent).toContain('Refresh the COS ERP DB Plugins connector in ChatGPT');
 });
 
 it('keeps the limit-only path when an existing config key is already empty', async () => {
@@ -156,12 +156,12 @@ it('routes exact plugin and tool identity for disabling a discovered tool', asyn
   const toggle = document.querySelector<HTMLInputElement>('.plugin-tool input')!;
   toggle.checked = false; toggle.dispatchEvent(new dom.window.Event('change')); await tick();
   expect(api.pluginsSetToolEnabled).toHaveBeenCalledWith('one', 'remember', false);
-  expect(document.querySelector('.toast')!.textContent).toContain('Refresh Chat On Steroids Plugins in ChatGPT');
+  expect(document.querySelector('.toast')!.textContent).toContain('Refresh the COS ERP DB Plugins connector in ChatGPT');
 });
 
 it('distinguishes a serving connector from evidence of ChatGPT contact', () => {
-  applyPluginsState({ config: { tunnel: { kind: 'manual' } }, status: { surfaces: [{ id: 'plugins', state: 'live', connectorName: 'Chat On Steroids Plugins', description: 'Plugins', localUrl: 'http://localhost/mcp', lastRequestAt: null }] } } as unknown as AppState);
-  expect(document.getElementById('pluginsConnectionStatus')!.textContent).toBe('Plugin online · waiting for ChatGPT');
+  applyPluginsState({ config: { tunnel: { kind: 'manual' } }, status: { surfaces: [{ id: 'plugins', state: 'live', connectorName: 'COS ERP DB Plugins', description: 'Plugins', localUrl: 'http://localhost/mcp', lastRequestAt: null }] } } as unknown as AppState);
+  expect(document.getElementById('pluginsConnectionStatus')!.textContent).toBe('Connector online · waiting for ChatGPT');
   expect(document.getElementById('pluginsSetup')).toBeNull();
   expect(document.querySelector('[data-panel="setup"] #pluginsTunnelId')).toBeNull();
   expect(document.querySelector('.plugin-connection')!.classList.contains('is-configured')).toBe(true);
@@ -171,7 +171,7 @@ it('distinguishes a serving connector from evidence of ChatGPT contact', () => {
 it('keeps saved plugin setup compact after restart even while its connector is offline', () => {
   applyPluginsState({ config: { tunnel: { kind: 'openai', pluginsTunnelId: 'saved-plugins' } }, status: { surfaces: [] } } as unknown as AppState);
   expect(document.querySelector('.plugin-connection')!.classList.contains('is-configured')).toBe(true);
-  expect(document.getElementById('pluginsConnectionStatus')!.textContent).toBe('Chat On Steroids Plugins offline');
+  expect(document.getElementById('pluginsConnectionStatus')!.textContent).toBe('Plugins connector offline');
   expect(document.getElementById('pluginsSetupLink')!.textContent).toBe('Plugin setup');
   applyPluginsState({ config: { tunnel: { kind: 'openai', pluginsTunnelId: '' } }, status: { surfaces: [] } } as unknown as AppState);
   expect(document.querySelector('.plugin-connection')!.classList.contains('is-configured')).toBe(false);
@@ -182,8 +182,8 @@ it('keeps first-use setup and the connector-refresh instruction visible, includi
   expect(document.querySelector('.plugin-connection')!.textContent).toContain('before your first use');
   expect(document.querySelector('.plugin-refresh-guide')!.textContent).toContain('After installing, updating or changing enabled plugins');
   applyPluginsState({ config: { tunnel: { kind: 'manual' } }, status: { surfaces: [{ id: 'plugins', state: 'live', lastRequestAt: 1, tools: [] }] } } as unknown as AppState);
-  expect(document.getElementById('pluginsSetupTitle')!.textContent).toBe('Chat On Steroids Plugins in ChatGPT');
-  expect(document.querySelector('.plugin-refresh-guide')!.textContent).toContain('refresh Chat On Steroids Plugins in ChatGPT');
+  expect(document.getElementById('pluginsSetupTitle')!.textContent).toBe('Your Plugins connector');
+  expect(document.querySelector('.plugin-refresh-guide')!.textContent).toContain('refresh COS ERP DB Plugins in ChatGPT');
   document.getElementById('pluginsOpenChatGPT')!.click(); await tick();
   expect(api.openLink).toHaveBeenCalledExactlyOnceWith('https://chatgpt.com/plugins');
   document.getElementById('pluginsSetupLink')!.click();
@@ -194,7 +194,7 @@ it('keeps first-use setup and the connector-refresh instruction visible, includi
 });
 
 it('keeps plugin connection setup local, preserves a draft and saves through the existing settings authority', async () => {
-  const next = { hasApiKey: true, config: { tunnel: { kind: 'openai', tunnelId: 'core-original', pluginsTunnelId: 'plugins-original' }, ui: { theme: 'dark' } }, status: { surfaces: [{ id: 'plugins', state: 'live', tools: ['get_scene_info'], connectorName: 'Chat On Steroids Plugins', description: 'External tools', lastRequestAt: 1 }] } } as unknown as AppState;
+  const next = { hasApiKey: true, config: { tunnel: { kind: 'openai', tunnelId: 'core-original', pluginsTunnelId: 'plugins-original' }, ui: { theme: 'dark' } }, status: { surfaces: [{ id: 'plugins', state: 'live', tools: ['get_scene_info'], connectorName: 'COS ERP DB Plugins', description: 'External tools', lastRequestAt: 1 }] } } as unknown as AppState;
   initPlugins(); applyPluginsState(next); await tick();
   document.getElementById('pluginsSetupLink')!.click();
   expect(document.getElementById('pluginDialogTitle')!.textContent).toBe('Plugin setup');
@@ -380,24 +380,24 @@ it('keeps a custom remote server without OAuth on its static credential', async 
 it('names this computer\'s own Plugins connector everywhere the page tells the user to act on it', async () => {
   // One ChatGPT account on several computers: this computer's connector carries its suffix,
   // and an instruction naming the plain one would send the user to the other computer's plugin.
-  const named = 'Chat On Steroids Plugins (Windows)';
+  const named = 'COS ERP DB Plugins (Windows)';
   const withName = (lastRequestAt: number | null) => ({ config: { tunnel: { kind: 'openai', pluginsTunnelId: '' } },
     status: { surfaces: [{ id: 'plugins', state: 'off', connectorName: named, lastRequestAt, tools: [] }] } }) as unknown as AppState;
   initPlugins(); await tick();
   applyPluginsState(withName(null));
-  expect(document.getElementById('pluginsSetupHint')!.textContent).toBe(`Add ${named} to ChatGPT once, so ChatGPT can use your installed plugins.`);
+  expect(document.getElementById('pluginsSetupHint')!.textContent).toBe(`Add the ${named} connector in ChatGPT once so it can use your installed plugins.`);
   expect(document.querySelector('.plugin-refresh-guide')!.textContent).toContain(`refresh ${named} in ChatGPT`);
   state.plugins[0]!.tools = [{ name: 'remember', exposedName: 'plugin_one_remember', enabled: true }];
   await refreshPlugins(); document.querySelector<HTMLButtonElement>('.plugin-entry')!.click();
   const toggle = document.querySelector<HTMLInputElement>('.plugin-tool input')!;
   toggle.checked = false; toggle.dispatchEvent(new dom.window.Event('change')); await tick();
-  expect(document.querySelector('.toast')!.textContent).toContain(`Refresh ${named} in ChatGPT`);
+  expect(document.querySelector('.toast')!.textContent).toContain(`Refresh the ${named} connector in ChatGPT`);
   // The name survives a language change, and a later state without a name falls back to the plain one.
   setLanguage('de');
   expect(document.querySelector('.plugin-refresh-guide')!.textContent).toContain(named);
   setLanguage('en');
   applyPluginsState({ config: { tunnel: { kind: 'openai', pluginsTunnelId: '' } }, status: { surfaces: [] } } as unknown as AppState);
-  expect(document.querySelector('.plugin-refresh-guide strong')!.textContent).toBe('Chat On Steroids Plugins');
+  expect(document.querySelector('.plugin-refresh-guide strong')!.textContent).toBe('COS ERP DB Plugins');
 });
 
 it('asks before uninstalling like removing a skill: Cancel first and focused, the destructive step last', async () => {

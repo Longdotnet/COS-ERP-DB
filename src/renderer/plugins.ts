@@ -62,7 +62,7 @@ async function mutate(work: ReturnType<typeof window.api.pluginsSnapshot>, notif
     return false;
   }
   if (own === epoch) { snapshot = result; pluginsLoaded = true; pluginsLoadFailed = false; renderInstalled(); }
-  if (notify) toast(t("Plugin settings saved. Refresh {0} in ChatGPT to update its tools.", [pluginsConnectorName()]));
+  if (notify) toast(t("Plugin settings saved. Refresh the {0} connector in ChatGPT to update its tools.", [pluginsConnectorName()]));
   return true;
 }
 /** This computer's Plugins connector name, which carries its suffix when one is set. */
@@ -80,16 +80,16 @@ export function applyPluginsState(next: AppState): void {
   const contacted = surface?.state === 'live' && !!surface.lastRequestAt;
   const configured = !!next.config.tunnel.pluginsTunnelId?.trim() || surface?.state === 'live';
   $('pluginsSetupTitle').closest('.plugin-connection')!.classList.toggle('is-configured', configured);
-  ui($('pluginsSetupTitle'), 'textContent', () => configured ? t("Chat On Steroids Plugins in ChatGPT") : t("Set up plugins before your first use"));
+  ui($('pluginsSetupTitle'), 'textContent', () => configured ? t("Your Plugins connector") : t("Set up plugins before your first use"));
   ui($('pluginsSetupHint'), 'textContent', () => configured
-    ? t("Your enabled plugins reach ChatGPT through one plugin there: Chat On Steroids Plugins. Manage its connection here.")
-    : t("Add {0} to ChatGPT once, so ChatGPT can use your installed plugins.", [pluginsConnectorName()]));
+    ? t("Your enabled plugins share one connector in ChatGPT. Manage its connection here.")
+    : t("Add the {0} connector in ChatGPT once so it can use your installed plugins.", [pluginsConnectorName()]));
   ui($('pluginsSetupLink'), 'textContent', () => configured ? t("Plugin setup") : t("Set up plugins"));
   ui($('pluginsRefreshName'), 'textContent', pluginsConnectorName);
   $('pluginsSetupLink').classList.toggle('btn-solid', !configured);
   ui(status, 'textContent', () => surface?.state === 'live'
-    ? contacted ? t("Connected to ChatGPT") : t("Plugin online · waiting for ChatGPT")
-    : configured ? t("Chat On Steroids Plugins offline") : t("Setup required · connect your plugins"));
+    ? contacted ? t("Connected to ChatGPT") : t("Connector online · waiting for ChatGPT")
+    : configured ? t("Plugins connector offline") : t("Setup required · connect your plugins"));
   status.dataset.live = String(surface?.state === 'live');
   ui(status, 'title', () => t(surface?.detail ?? ''));
   const setupStatus = document.getElementById('pluginSetupStatus');

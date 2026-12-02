@@ -78,6 +78,17 @@ describe('browser DOM observations and exact targets',()=>{
     expect(snapshot.text).toContain('Second line');
   });
 
+  it('preserves explicit ARIA roles on text inputs and exposes hidden file inputs only when requested',()=>{
+    const {run,ref}=page('<input type="text" role="combobox" aria-label="Recipient"><input type="file" name="Filedata" multiple style="display:none">');
+    const ordinary=run<Snapshot>('snapshot');
+    expect(ordinary.text).toContain('combobox "Recipient"');
+    expect(ordinary.text).not.toContain('file "Filedata"');
+    const files=run<Snapshot>('snapshot',{includeFileInputs:true});
+    const file=ref(files,'file "Filedata"');
+    expect(files.text).toContain('(hidden, multiple)');
+    expect(run('fileInput',{ref:file})).toEqual({multiple:true,accept:''});
+  });
+
   it('traverses layoutless display:contents wrappers without exposing hidden or inert subtrees',()=>{
     const {run,ref,w}=page('<div style="display:contents"><div role="textbox" contenteditable="true" aria-label="Composer">Draft</div></div><div style="display:none"><button>Hidden</button></div><div inert><button>Inert</button></div>');
     Object.defineProperty(w.document.body.firstElementChild!,'getClientRects',{value:()=>[]});
@@ -87,6 +98,32 @@ describe('browser DOM observations and exact targets',()=>{
     expect(full.text).not.toContain('Hidden');
     expect(full.text).not.toContain('Inert');
     expect(full.text).toContain('Draft');
+  });
+
+  it('does not prune descendants that explicitly restore visibility under a visibility:hidden ancestor',()=>{
+    const {run,ref}=page('<div style="visibility:hidden"><div style="visibility:visible"><input role="combobox" aria-label="Recipient"></div></div><div style="display:none"><input aria-label="Never"></div>');
+    const snapshot=run<Snapshot>('snapshot',{filter:'Recipient'});
+    expect(ref(snapshot,'combobox "Recipient"')).toBeTruthy();
+    expect(run<Snapshot>('snapshot').text).not.toContain('Never');
+  });
+
+  it('finds one semantic target with bounded context without dumping unrelated page content',()=>{
+    const {run}=page('<aside><button>Save</button></aside><section aria-label="Profile editor"><label>Email<input aria-label="Email"></label><button>Save</button></section>');
+    const result=run<any>('find',{role:'textbox',name:'Email',match:'exact',limit:5});
+    expect(result).toMatchObject({found:true,timedOut:false,matches:[expect.objectContaining({role:'textbox',name:'Email'})]});
+    expect(result.matches[0].ref).toMatch(/^page:frame:e/);
+    expect(result.matches[0].context.join(' ')).toContain('Profile editor');
+    expect(JSON.stringify(result)).not.toContain('aside');
+  });
+
+  it('waits locally for a semantic target mutation and can wait for its absence',async()=>{
+    const {run,w}=page('<main id="root"></main>');
+    const present=run<Promise<any>>('find',{role:'button',name:'Continue',waitFor:'present',timeoutMs:500});
+    w.setTimeout(()=>{w.document.querySelector('#root')!.innerHTML='<button>Continue</button>';},10);
+    expect(await present).toMatchObject({found:true,timedOut:false,matches:[expect.objectContaining({role:'button',name:'Continue'})]});
+    const absent=run<Promise<any>>('find',{role:'button',name:'Continue',waitFor:'absent',timeoutMs:500});
+    w.setTimeout(()=>{w.document.querySelector('button')!.remove();},10);
+    expect(await absent).toMatchObject({found:false,timedOut:false});
   });
 
   it('reports value truncation for per-string, property-count, key and depth limits',()=>{

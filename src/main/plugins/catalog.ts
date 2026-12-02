@@ -115,6 +115,38 @@ export const pluginCatalog: PluginCatalogEntry[] = [
       'Keep the Unity project open while using these tools. This community integration is maintained by Coplay/Aura and is not affiliated with Unity Technologies.',
     ],
   },
+  {
+    id: 'rea',
+    name: 'REA Reverse Engineering',
+    description: 'Inspect shipped binaries, .NET assemblies, Electron apps, packages and runtime evidence through REA.',
+    icon: 'custom',
+    color: '#6f7d8c',
+    source: { kind: 'npm', package: 'rea-agents', version: '6.5.0', args: ['mcp'] },
+    homepage: 'https://github.com/morluto/rea',
+    license: 'MIT',
+    fields: [],
+    defaultConfig: {
+      REA_MCP_INPUT_SCHEMA_PROFILE: 'compact',
+      REA_MCP_OUTPUT_SCHEMA_PROFILE: 'off',
+    },
+    inheritEnvironment: ['GHIDRA_INSTALL_DIR', 'JAVA_HOME'],
+    defaultLongestCallSeconds: 600,
+    tools: [
+      'binary_session',
+      'open_binary',
+      'inspect_managed_artifact',
+      'analyze_javascript_application',
+      'inspect_artifact',
+      'trace_application_feature',
+    ],
+    instructions: [
+      'Install Node.js 22.19 or newer before installing this plugin.',
+      'CoS starts REA as a local stdio MCP server and keeps REA target, provider and Evidence lifecycle inside the REA process.',
+      'The reviewed compact input-schema and output-schema-off settings keep REA\'s full tool catalog within the Plugins connector publication budget while REA still validates canonical tool results.',
+      'When present on the host process, the reviewed recipe forwards GHIDRA_INSTALL_DIR and JAVA_HOME only; explicit per-installation configuration still wins.',
+      'For agent routing guidance, install the recommended /reverse-engineer-anything Skill from the Skills page.',
+    ],
+  },
 ];
 
 /** Reviewed notices belong to an exact distribution, never every version of a package. */

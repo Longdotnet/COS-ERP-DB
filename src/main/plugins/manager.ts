@@ -7,7 +7,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { getMcpConfigForManifest, vAny } from '@anthropic-ai/mcpb/browser';
 import { getSecret, setSecret, clearSecret } from '../secrets.js';
 import { readDurable, writeDurableNow } from '../durable.js';
-import { setEnvValue } from '../env.js';
+import { envValue, setEnvValue } from '../env.js';
 import { redactCredentialText } from '../redaction.js';
 import type { PluginConfigPatch, PluginInstallRequest, PluginSnapshot, PluginView } from '../../shared/plugins.js';
 import { DEFAULT_PLUGIN_LONGEST_CALL_SECONDS, MAX_PLUGIN_LONGEST_CALL_SECONDS } from '../../shared/plugins.js';
@@ -22,10 +22,21 @@ import { SURFACES, surfaceDefinition } from '../mcp/surfaces.js';
 /**
  * How long a local (stdio) plugin may take to start and answer MCP initialize. A Python server's
  * first start after install compiles its bytecode, and on Windows antivirus scans every new file:
- * 20 s was not always enough (Unity on a hosted Windows runner, 2026-10-10), and a timed-out start
- * leaves the plugin in an error state until the user restarts it. Starts run in the background.
+ * 20 s was not always enough (Unity on a hosted Windows runner, 2026-10-10). Heavier Node servers
+ * can also spend tens of seconds loading their command graph before initialize is answered (REA on
+ * Windows, 2026-10-28). A timed-out start leaves the plugin in an error state until restart, while
+ * starts themselves run in the background, so keep enough bounded headroom for a busy host.
  */
-export const STDIO_START_TIMEOUT_MS = 60_000;
+export const STDIO_START_TIMEOUT_MS = 120_000;
+
+/**
+ * Local servers may build a large validated tool catalogue after initialize. Keep remote discovery
+ * on its existing tighter network budget, while stdio gets bounded room for local CPU/AV contention.
+ */
+export const STDIO_DISCOVERY_TIMEOUT_MS = 60_000;
+export const STDIO_DISCOVERY_REQUEST_TIMEOUT_MS = 30_000;
+const REMOTE_DISCOVERY_TIMEOUT_MS = 20_000;
+const REMOTE_DISCOVERY_REQUEST_TIMEOUT_MS = 15_000;
 
 const REMOTE_RETRY_FIRST_MS = 10_000;
 const REMOTE_RETRY_MAX_MS = 300_000;
@@ -372,8 +383,11 @@ export class PluginManager {
       if (source.auth && source.kind !== 'remote') throw new Error('OAuth requires a remote source.');
       if (source.kind === 'github') source = resolveGithub(source);
       if (source.kind === 'remote') this.remoteUrl(source.url);
-      this.validateConfig(request.config ?? {});
-      const callLimit = request.longestCallSeconds === undefined ? DEFAULT_PLUGIN_LONGEST_CALL_SECONDS : longestCallSeconds(request.longestCallSeconds);
+      const config = { ...(catalog?.defaultConfig ?? {}), ...(request.config ?? {}) };
+      this.validateConfig(config);
+      const callLimit = longestCallSeconds(
+        request.longestCallSeconds ?? catalog?.defaultLongestCallSeconds ?? DEFAULT_PLUGIN_LONGEST_CALL_SECONDS,
+      );
       const id = randomUUID(),
         directory = await this.createGeneration(id);
       let row: RecordEntry | undefined;
@@ -385,7 +399,7 @@ export class PluginManager {
           name: (request.name ?? catalog?.name ?? source.package ?? 'Custom MCP').slice(0, 100),
           catalogId: catalog?.id,
           source,
-          config: request.config ?? {},
+          config,
           longestCallSeconds: callLimit,
           credentialKeys: [],
           version: launch.version,
@@ -670,17 +684,29 @@ export class PluginManager {
       );
     return url;
   }
-  private async discover(client: Client): Promise<Tool[]> {
+  private async discover(client: Client, local = false): Promise<Tool[]> {
     const tools: Tool[] = [];
     let cursor: string | undefined;
     const cursors = new Set<string>();
-    const deadline = Date.now() + 20000;
+    const totalTimeout = local ? STDIO_DISCOVERY_TIMEOUT_MS : REMOTE_DISCOVERY_TIMEOUT_MS;
+    const requestTimeout = local ? STDIO_DISCOVERY_REQUEST_TIMEOUT_MS : REMOTE_DISCOVERY_REQUEST_TIMEOUT_MS;
+    const deadline = Date.now() + totalTimeout;
     let pages = 0;
     do {
       if (++pages > 16 || Date.now() >= deadline) throw new Error('Server discovery exceeded its page/time limit');
       // Read one protocol page so limits apply before another page is requested.
       // SDK listTools() without a cursor aggregates every page before returning.
-      const page = await client.request({ method: 'tools/list', ...(cursor === undefined ? {} : { params: { cursor } }) }, { timeout: Math.max(1, Math.min(15000, deadline - Date.now())) });
+      let page;
+      try {
+        page = await client.request(
+          { method: 'tools/list', ...(cursor === undefined ? {} : { params: { cursor } }) },
+          { timeout: Math.max(1, Math.min(requestTimeout, deadline - Date.now())) },
+        );
+      } catch (error) {
+        if (error instanceof SdkError && error.code === SdkErrorCode.RequestTimeout)
+          throw new Error(`Server tool discovery timed out after ${Math.round(requestTimeout / 1000)} seconds`);
+        throw error;
+      }
       tools.push(...page.tools);
       if (tools.length > PLUGIN_DISCOVERY_MAX_TOOLS || Buffer.byteLength(JSON.stringify(tools)) > PLUGIN_DISCOVERY_MAX_BYTES)
         throw new Error(`Server discovery exceeds ${PLUGIN_DISCOVERY_MAX_TOOLS} tools or ${PLUGIN_DISCOVERY_MAX_BYTES / 1024 / 1024} MB; configure a smaller server toolset`);
@@ -827,6 +853,14 @@ export class PluginManager {
           if (manifest.server.type === 'binary') launch.command = await packagedPath(launch.command);
         }
         const env = pluginEnvironment();
+        const catalog = row.catalogId ? pluginCatalog.find((entry) => entry.id === row.catalogId) : undefined;
+        // Local plugins intentionally start from the MCP SDK's minimal environment instead of
+        // inheriting every desktop-process variable. A reviewed recipe may opt specific non-secret
+        // host variables back in; per-installation config below remains authoritative.
+        for (const key of catalog?.inheritEnvironment ?? []) {
+          const value = envValue(process.env, key);
+          if (value !== undefined) setEnvValue(env, key, value);
+        }
         // Use the upstream response policy, not markdown surgery after execution. Apply at
         // launch so existing official installations also stop echoing submitted/generated code.
         // Explicit user configuration/CLI options retain their normal precedence.
@@ -849,9 +883,15 @@ export class PluginManager {
           maxBufferSize: 16 * 1024 * 1024,
         });
         this.connecting.set(client, transport);
-        await client.connect(transport, { timeout: STDIO_START_TIMEOUT_MS });
+        try {
+          await client.connect(transport, { timeout: STDIO_START_TIMEOUT_MS });
+        } catch (error) {
+          if (error instanceof SdkError && error.code === SdkErrorCode.RequestTimeout)
+            throw new Error(`Server initialization timed out after ${Math.round(STDIO_START_TIMEOUT_MS / 1000)} seconds`);
+          throw error;
+        }
       }
-      const tools = await this.discover(client);
+      const tools = await this.discover(client, row.source.kind !== 'remote');
       signal.throwIfAborted();
       if (row.catalogId === 'blender') {
         const probe = tools.find((t) => t.name === 'get_scene_info');
@@ -884,7 +924,7 @@ export class PluginManager {
         void this.serial(row.id, async () => {
           if (this.live.get(row.id) !== live || !row.enabled) return;
           try {
-            const refreshed = await this.discover(client);
+            const refreshed = await this.discover(client, row.source.kind !== 'remote');
             if (this.live.get(row.id) !== live || row.status !== 'connecting') return;
             live.tools = refreshed;
             this.publishTools(row, refreshed);

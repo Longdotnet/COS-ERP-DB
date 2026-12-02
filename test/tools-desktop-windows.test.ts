@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { capabilityTools, DESKTOP_CAPABILITIES, type Capabilities } from '../src/shared/types.js';
 import { BROWSER_READ_TOOLS, BROWSER_WRITE_TOOLS } from '../src/shared/browser-control.js';
+import { COS_ERP_DB_DESKTOP_TOOLS } from '../src/cos-erp-db/integration/desktop-surface.js';
 
 const native = vi.hoisted(() => ({
   act: vi.fn(), getWindowState: vi.fn(), call: null as any, apis: [] as any[],
@@ -70,9 +71,10 @@ describe('Windows Desktop public registrar', () => {
     for (const capability of DESKTOP_CAPABILITIES) {
       const caps = { screen: false, control: false, clipboardRead: false, clipboardWrite: false, [capability]: true };
       const browser = capability === 'screen' ? BROWSER_READ_TOOLS : capability === 'control' ? BROWSER_WRITE_TOOLS : [];
-      expect(capabilityTools(capability, 'windows')).toEqual([...browser, ...surface(caps).tools.keys()]);
-      expect(capabilityTools(capability, 'linux')).toEqual(browser);
-      expect(capabilityTools(capability)).toEqual(browser);
+      const fork = capability === 'screen' ? COS_ERP_DB_DESKTOP_TOOLS : [];
+      expect(capabilityTools(capability, 'windows')).toEqual([...browser, ...fork, ...surface(caps).tools.keys()]);
+      expect(capabilityTools(capability, 'linux')).toEqual([...browser, ...fork]);
+      expect(capabilityTools(capability)).toEqual([...browser, ...fork]);
     }
   });
 

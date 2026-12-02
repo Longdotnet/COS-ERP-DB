@@ -29,6 +29,7 @@ import { learnedConnectorName } from '../connector-identity.js';
 import { WINDOWS_COMPUTER_METHODS, WINDOWS_COMPUTER_READ_METHODS, WINDOWS_COMPUTER_INPUT_METHODS } from '../../shared/windows-computer.js';
 import { BROWSER_TOOLS, BROWSER_READ_TOOLS, BROWSER_WRITE_TOOLS } from '../../shared/browser-control.js';
 import { COS_ERP_DB_CORE_TOOLS } from '../../cos-erp-db/integration/core-surface.js';
+import { COS_ERP_DB_DESKTOP_TOOLS } from '../../cos-erp-db/integration/desktop-surface.js';
 
 export const SURFACE_IDS = ['core', 'desktop', 'plugins'] as const;
 export type SurfaceId = (typeof SURFACE_IDS)[number];
@@ -134,7 +135,7 @@ const DESKTOP: SurfaceDefinition = {
     'and reading the clipboard or copying and pasting text between programs.',
   cardSummary: 'Browser and desktop apps.',
   required: false,
-  tools: [...BROWSER_TOOLS, ...WINDOWS_COMPUTER_METHODS, 'read_clipboard', 'write_clipboard', 'observe', 'computer', 'linux_observe', 'linux_act', 'exec']
+  tools: [...BROWSER_TOOLS, ...COS_ERP_DB_DESKTOP_TOOLS, ...WINDOWS_COMPUTER_METHODS, 'read_clipboard', 'write_clipboard', 'observe', 'computer', 'linux_observe', 'linux_act', 'exec']
 };
 
 const PLUGINS: SurfaceDefinition = {
@@ -178,12 +179,17 @@ export function liveConnectorName(id: SurfaceId): string {
 /** Platform/capability projection used by setup; each registrar enforces the same split. */
 export function desktopToolNames(caps: Capabilities, platform: NodeJS.Platform = process.platform): string[] {
   const browser = [...(caps.screen ? BROWSER_READ_TOOLS : []), ...(caps.control ? BROWSER_WRITE_TOOLS : [])];
-  if (platform === 'linux') return [...browser, ...(getConfig().ui.linuxDesktopEnabled === true
+  const fork = [
+    ...(caps.screen ? COS_ERP_DB_DESKTOP_TOOLS.filter(tool => tool === 'browser_files') : []),
+    ...(caps.screen && caps.control ? COS_ERP_DB_DESKTOP_TOOLS.filter(tool => tool !== 'browser_files') : [])
+  ];
+  if (platform === 'linux') return [...browser, ...fork, ...(getConfig().ui.linuxDesktopEnabled === true
     ? [...(caps.screen ? ['linux_observe'] : []), ...(caps.control ? ['linux_act'] : [])] : [])];
-  if (!desktopAutomationSupported(platform)) return browser;
-  if (platform !== 'win32') return [...browser, ...(caps.screen ? ['observe'] : []), ...(caps.control || caps.clipboardRead || caps.clipboardWrite ? ['computer'] : [])];
+  if (!desktopAutomationSupported(platform)) return [...browser, ...fork];
+  if (platform !== 'win32') return [...browser, ...fork, ...(caps.screen ? ['observe'] : []), ...(caps.control || caps.clipboardRead || caps.clipboardWrite ? ['computer'] : [])];
   return [
     ...browser,
+    ...fork,
     ...(caps.screen ? WINDOWS_COMPUTER_READ_METHODS : []),
     ...(caps.control ? WINDOWS_COMPUTER_INPUT_METHODS : []),
     ...(caps.clipboardRead ? ['read_clipboard'] : []),

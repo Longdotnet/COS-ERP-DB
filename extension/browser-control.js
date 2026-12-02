@@ -159,7 +159,7 @@ export function createBrowserControl(chrome, transport, protectedTab = () => fal
         (chatGPTUrl(tab.url) || protectedTab(state.tabId,tab.url,command?.conversationId))) {
       error('BROWSER_NETWORK_PROTECTED: ChatGPT and protected tabs cannot expose response traffic.');
     }
-    const observes = ['browser_snapshot','browser_screenshot','browser_console','browser_network'].includes(command?.tool);
+    const observes = ['browser_snapshot','browser_find','browser_screenshot','browser_console','browser_network'].includes(command?.tool);
     if (!observes && protectedTab(state.tabId, tab.url, command?.conversationId)) error('BROWSER_EXECUTOR_TAB: active ChatGPT orchestration owns this tab. browser_snapshot can inspect its DOM directly without attach. Input, navigation and arbitrary JavaScript remain unavailable here.');
     return tab;
   }
@@ -368,13 +368,38 @@ export function createBrowserControl(chrome, transport, protectedTab = () => fal
       chrome.tabs.onUpdated.addListener(changed);chrome.tabs.onRemoved.addListener(removed);void check();
     });
   }
+  async function waitForSettledTab(state,command,timeoutMs) {
+    await authorize(command,false);
+    const waitMs=Math.max(1,Math.min(5000,timeoutMs || 1500,command.expiresAt-Date.now()));
+    const settled=await new Promise((resolve,reject)=>{
+      let done=false;
+      const finish=(cause,tab)=>{
+        if(done)return;done=true;clearTimeout(timer);
+        chrome.tabs.onUpdated.removeListener(changed);chrome.tabs.onRemoved.removeListener(removed);
+        cause?reject(cause):resolve(tab || null);
+      };
+      const check=()=>getTab(state.tabId).then(tab=>{
+        alive(state,command);
+        if(!tab.url || tab.pendingUrl && tab.pendingUrl!==tab.url || tab.status==='loading')return;
+        pageURL(tab.url);finish(null,tab);
+      }).catch(finish);
+      const changed=changedId=>{if(changedId===state.tabId)void check();};
+      const removed=removedId=>{if(removedId===state.tabId)finish(new Error('BROWSER_TAB_CLOSED: the waited tab was closed. Do not recreate it automatically.'));};
+      const timer=setTimeout(()=>finish(),waitMs);
+      chrome.tabs.onUpdated.addListener(changed);chrome.tabs.onRemoved.addListener(removed);void check();
+    });
+    await authorize(command,false);
+    const tab=settled || await getTab(state.tabId);
+    return {tabId:handle(state.tabId),pageId:state.pageId,url:cut(tab.url,2000),title:cut(tab.title,500),status:tab.status || 'unknown',settled:!!settled};
+  }
+  async function held(command) {
+    const state=tabs.get(command.args.tabId);
+    if(!state){await getTab(command.args.tabId);error('BROWSER_TAB_NOT_OWNED: the tab still exists but has no live attachment. Chrome may have ended debugging or the extension restarted. Explicitly attach this same tab, then take a fresh observation. Do not open a replacement.');}
+    if(!owns(state,command))error('BROWSER_TAB_OWNED: another conversation owns this tab. browser_snapshot can inspect it without taking its attachment.');
+    alive(state,command);return state;
+  }
   async function owned(command) {
-    const state = tabs.get(command.args.tabId);
-    if (!state) {
-      await getTab(command.args.tabId);
-      error('BROWSER_TAB_NOT_OWNED: the tab still exists but has no live attachment. Chrome may have ended debugging or the extension restarted. Explicitly attach this same tab, then take a fresh observation. Do not open a replacement.');
-    }
-    if (!owns(state, command)) error('BROWSER_TAB_OWNED: another conversation owns this tab. browser_snapshot can inspect it without taking its attachment.');
+    const state = await held(command);
     // Releasing only revokes this caller's existing lease. Do not inspect or
     // reinitialize a page that became protected, navigated, or closed meanwhile.
     if (command.tool === 'browser_tabs' && command.args.action === 'release') { alive(state,command); return state; }
@@ -449,7 +474,9 @@ export function createBrowserControl(chrome, transport, protectedTab = () => fal
     return { key:actual,code,windowsVirtualKeyCode:vk,modifiers,...(!(modifiers & 7) && (actual.length === 1 || key === 'Enter') ? { text:key === 'Enter' ? '\r' : actual } : {}) };
   }
   async function action(state,args,command) {
+    const beforePageId = state.pageId, beforeSeq = state.seq, startedAt = Date.now();
     const a = args.action;
+    let uploadFiles = null;
     if (a === 'dialog') {
       if (typeof args.accept !== 'boolean' || !state.dialog) error('BROWSER_DIALOG_REQUIRED: inspect pending dialog and specify accept.');
       await input(state,'Page.handleJavaScriptDialog',{ accept:args.accept,promptText:args.text || '' },command);
@@ -473,6 +500,25 @@ export function createBrowserControl(chrome, transport, protectedTab = () => fal
         await input(state,'Input.dispatchKeyEvent',{type:'keyDown',key:'Backspace',code:'Backspace',windowsVirtualKeyCode:8},command);
         await send(state,'Input.dispatchKeyEvent',{type:'keyUp',key:'Backspace',code:'Backspace',windowsVirtualKeyCode:8});
       } else await input(state,'Input.insertText',{text:args.text},command);
+    } else if (a === 'upload') {
+      if (!args.ref || !Array.isArray(args.files) || !args.files.length || args.files.length > 10 || args.files.some(file => typeof file !== 'string' || !file)) error('BROWSER_UPLOAD_REQUIRED: pass an authorized file input ref and one to ten staged files.');
+      await authorize(command);
+      const frameId = state.refFrames?.get(args.ref);
+      const info = await page(state,'fileInput',{ref:args.ref,frameId},command);
+      if (!info.multiple && args.files.length !== 1) error('BROWSER_UPLOAD_MULTIPLE_UNAVAILABLE: this file input accepts one file.');
+      const ctx = await context(state,frameId);
+      const expression = `globalThis.__cosBrowserControl?.refs.get(${JSON.stringify(args.ref)})`;
+      const resolved = await send(state,'Runtime.evaluate',{expression,contextId:ctx.id,returnByValue:false,awaitPromise:false},ctx.sessionId,command);
+      const objectId = resolved.result?.objectId;
+      if (!objectId || resolved.result?.subtype !== 'node') error('BROWSER_REF_STALE: file input is no longer available; snapshot again.');
+      try {
+        await send(state,'DOM.setFileInputFiles',{files:args.files,objectId},ctx.sessionId,command);
+        uploadFiles = args.files.map(file => String(file).split(/[\\/]/).pop()).filter(Boolean).slice(0,10);
+      } catch {
+        error('BROWSER_UPLOAD_FAILED: Chrome rejected the authorized staged file upload. Inspect the page before retrying.');
+      } finally {
+        await send(state,'Runtime.releaseObject',{objectId},ctx.sessionId).catch(()=>{});
+      }
     } else if (a === 'select') {
       if (!args.ref || !Array.isArray(args.values)) error('BROWSER_SELECT_REQUIRED: pass ref and values.');
       await authorize(command); await currentTab(state,command);
@@ -503,7 +549,50 @@ export function createBrowserControl(chrome, transport, protectedTab = () => fal
       }
     }
     state.screenshot = null;
-    return { tabId:handle(state.tabId),pageId:state.pageId,accepted:true,message:'Input dispatched; observe the page to verify the effect.' };
+    const settleMs = Math.max(0,Math.min(1000,Number(args.settleMs) || 0));
+    if (settleMs) await new Promise(resolve=>setTimeout(resolve,settleMs));
+    const tab = await getTab(state.tabId);
+    const network = [...state.network.values()].filter(row => row.seq > beforeSeq);
+    return { tabId:handle(state.tabId),pageId:state.pageId,accepted:true,action:a,
+      evidence:{elapsedMs:Date.now()-startedAt,pageChanged:state.pageId!==beforePageId,url:cut(tab.url,2000),title:cut(tab.title,500),status:tab.status || 'unknown',
+        dialog:state.dialog || null,network:{events:network.length,finished:network.filter(row=>row.finished).length,failed:network.filter(row=>row.failed).length},
+        ...(uploadFiles ? {upload:{browserAccepted:true,fileNames:uploadFiles}} : {})},
+      message:'Input dispatched; use this action evidence first, then scoped find/snapshot only when stronger proof is needed.' };
+  }
+  async function fillForm(state,args,command) {
+    const beforePageId = state.pageId, beforeSeq = state.seq, startedAt = Date.now();
+    const completed = [];
+    for (let index = 0; index < args.fields.length; index++) {
+      if (state.dialog) return {tabId:handle(state.tabId),pageId:state.pageId,accepted:true,completedCount:completed.length,completed,stopped:{index,reason:'dialog',dialog:state.dialog}};
+      const field = args.fields[index];
+      try {
+        if (field.action === 'fill') {
+          await authorize(command);
+          await page(state,'focus',{ref:field.ref,frameId:state.refFrames?.get(field.ref),replace:true},command);
+          if (!field.text) {
+            await input(state,'Input.dispatchKeyEvent',{type:'keyDown',key:'Backspace',code:'Backspace',windowsVirtualKeyCode:8},command);
+            await send(state,'Input.dispatchKeyEvent',{type:'keyUp',key:'Backspace',code:'Backspace',windowsVirtualKeyCode:8});
+          } else await input(state,'Input.insertText',{text:field.text},command);
+        } else if (field.action === 'select') {
+          await authorize(command); await currentTab(state,command);
+          await page(state,'select',{ref:field.ref,frameId:state.refFrames?.get(field.ref),values:field.values},command);
+        } else error('BROWSER_FILL_FORM_FIELD_UNKNOWN');
+        completed.push({index,action:field.action,ref:field.ref});
+      } catch (cause) {
+        const message = cut(cause?.message || cause,1000);
+        if (/^BROWSER_(?:PAGE_STALE|REF_STALE|ELEMENT_|NOT_EDITABLE|NOT_SELECT|OPTION_|FOCUS_|SELECTION_)/.test(message)) {
+          return {tabId:handle(state.tabId),pageId:state.pageId,accepted:true,completedCount:completed.length,completed,stopped:{index,reason:'deterministic',error:message}};
+        }
+        throw cause;
+      }
+      if (state.pageId !== beforePageId) return {tabId:handle(state.tabId),pageId:state.pageId,accepted:true,completedCount:completed.length,completed,stopped:{index:index+1,reason:'page_changed'}};
+    }
+    const settleMs = Math.max(0,Math.min(1000,Number(args.settleMs) || 0));
+    if (settleMs) await new Promise(resolve=>setTimeout(resolve,settleMs));
+    const tab = await getTab(state.tabId), network=[...state.network.values()].filter(row=>row.seq>beforeSeq);
+    return {tabId:handle(state.tabId),pageId:state.pageId,accepted:true,completedCount:completed.length,completed,
+      evidence:{elapsedMs:Date.now()-startedAt,pageChanged:state.pageId!==beforePageId,url:cut(tab.url,2000),title:cut(tab.title,500),status:tab.status || 'unknown',dialog:state.dialog || null,
+        network:{events:network.length,finished:network.filter(row=>row.finished).length,failed:network.filter(row=>row.failed).length}}};
   }
   async function screenshot(state,args,command) {
     const pageId = state.pageId;
@@ -707,7 +796,7 @@ export function createBrowserControl(chrome, transport, protectedTab = () => fal
   async function execute(command) {
     if (command.epoch !== epoch || command.expiresAt <= Date.now()) error('BROWSER_EXPIRED: no operation dispatched.');
     const {tool,args} = command;
-    const writes = ['browser_action','browser_navigate','browser_evaluate'].includes(tool) || tool === 'browser_tabs' && ['new','close'].includes(args.action);
+    const writes = ['browser_action','browser_fill_form','browser_navigate','browser_evaluate'].includes(tool) || tool === 'browser_tabs' && ['new','watch','close'].includes(args.action);
     if (!(writes ? policy.write : policy.read)) error('BROWSER_PERMISSION_REVOKED');
     if (tool === 'browser_tabs') {
       if (args.action === 'list') {
@@ -762,7 +851,19 @@ export function createBrowserControl(chrome, transport, protectedTab = () => fal
             message:'The tab was created and its requested navigation started; attachment did not complete. Do not repeat new. Inspect this tab if it still exists; attach the same tab only when interaction is needed and available.'}};
         }
       }
+      if (args.action === 'wait') return {value:await waitForSettledTab(await held(command),command,args.timeoutMs)};
       const state = await owned(command);
+      if (args.action === 'watch') {
+        await authorize(command);
+        const tab = await currentTab(state,command);
+        const shown = await chrome.tabs.update(state.tabId,{active:true});
+        const windowId = shown?.windowId ?? tab.windowId;
+        if (Number.isInteger(windowId)) {
+          const window = await chrome.windows.get(windowId).catch(()=>null);
+          await chrome.windows.update(windowId,window?.state === 'minimized' ? {state:'normal',focused:true} : {focused:true});
+        }
+        return {value:{tabId:handle(state.tabId),watching:true,windowId}};
+      }
       if (args.action === 'release') { await release(state); return {value:{tabId:handle(state.tabId),released:true}}; }
       if (args.action === 'close') { await authorize(command); await currentTab(state,command); await chrome.tabs.remove(state.tabId); await release(state); return {value:{tabId:handle(state.tabId),closed:true}}; }
       error('BROWSER_TABS_ACTION_UNKNOWN');
@@ -780,8 +881,18 @@ export function createBrowserControl(chrome, transport, protectedTab = () => fal
       for (const ref of refs) state.refFrames.set(ref,frameId);
       return {value:{...value,tabId:handle(state.tabId),pageId:state.pageId,frameId,frames,dialog:state.dialog}};
     }
+    if (tool === 'browser_find') {
+      if (state.dialog) return {value:{tabId:handle(state.tabId),pageId:state.pageId,dialog:state.dialog,found:false,matches:[],timedOut:false,waitedMs:0}};
+      const frames = await frameList(state),frameId = args.frameId || frames[0]?.frameId;
+      const {refs,...value} = await page(state,'find',{...args,frameId},command);
+      state.refFrames ||= new Map();
+      for (const [ref,frame] of state.refFrames) if (frame === frameId || !ref.startsWith(`${state.pageId}:`)) state.refFrames.delete(ref);
+      for (const ref of refs || value.matches?.map(match=>match.ref) || []) if (ref) state.refFrames.set(ref,frameId);
+      return {value:{...value,tabId:handle(state.tabId),pageId:state.pageId,frameId,dialog:state.dialog}};
+    }
     if (tool === 'browser_screenshot') return screenshot(state,args,command);
     if (tool === 'browser_action') return {value:await action(state,args,command)};
+    if (tool === 'browser_fill_form') return {value:await fillForm(state,args,command)};
     if (tool === 'browser_navigate') {
       if (args.action === 'url') {
         const url = pageURL(args.url);

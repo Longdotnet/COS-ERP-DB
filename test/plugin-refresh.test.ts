@@ -19,6 +19,7 @@ beforeEach(async () => { vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clea
 afterEach(async () => { resetPluginRefreshForTests(); resetDurableForTests(); vi.restoreAllMocks(); await removeTempDir(directory); vi.useRealTimers(); });
 const publish = (version = '1', declarations = tools) => { publishPluginSurface('core', 'Chat On Steroids Core', version, 'Instructions', declarations); vi.advanceTimersByTime(20_000); };
 const publishPlugins = (declarations: PluginToolSchema[]) => { publishPluginSurface('plugins', 'Chat On Steroids Plugins', '1', 'Instructions', declarations); vi.advanceTimersByTime(20_000); };
+const publishDesktop = (declarations: PluginToolSchema[]) => { publishPluginSurface('desktop', 'Chat On Steroids Desktop', '1', 'Instructions', declarations); vi.advanceTimersByTime(20_000); };
 const claim = (request: { id: string }, declarations = [{ ...tools[0]!, description: 'Older declaration' }]) => claimPluginRefresh({ ...request, appId, connectorName: 'Chat On Steroids Core', tools: declarations });
 const consumeStartup = consumeRequestedPluginRefreshStartup;
 it.each(['claimed', 'manual', 'completed'] as const)('keeps the scoped enrolled App ID in an explicit %s observation without another Refresh claim', async state => {
@@ -548,6 +549,17 @@ it('requires a recognizable exact tool set for enrollment and refreshes stale de
   expect(await completePluginRefresh({ ...next, appId, tools })).toBe(false);
   expect(await completePluginRefresh({ ...next, appId, tools: changed })).toBe(true);
 });
+it('recognizes the current Desktop surface above the Core tool-count guard', async () => {
+  const catalog: PluginToolSchema[] = Array.from({ length: 25 }, (_, i) => ({
+    name: `desktop_tool_${i}`, description: `Desktop tool ${i}`, inputSchema: { type: 'object', properties: { value: { type: 'string' } } }
+  }));
+  publishDesktop(catalog);
+  const request = (await pendingPluginRefreshes())[0]!;
+  expect(request.surface).toBe('desktop');
+  const installed = catalog.map(tool => ({ ...tool }));
+  installed[0] = { ...installed[0]!, description: 'Older Desktop declaration' };
+  expect(await claimPluginRefresh({ ...request, appId, connectorName: 'Chat On Steroids Desktop', tools: installed })).toBe(true);
+});
 it.each([{ count: 118, codeMode: false }, { count: 118, codeMode: true }, { count: 256, codeMode: true }])('enrolls legacy Plugins into $count tools with code mode $codeMode and requires the complete expanded catalog', async ({ count, codeMode }) => {
   const catalog: PluginToolSchema[] = Array.from({ length: count }, (_, i) => ({
     name: `plugin_tool_${i}`, description: `Plugin tool ${i}`, inputSchema: { type: 'object', properties: { value: { type: 'string' } } },
@@ -744,6 +756,15 @@ it('enrolls a stale connector by a tunnel this app serves, never by the page alo
   expect(await enroll({ tunnelId: 'tunnel_ours0001', ownsTunnel: ours })).toBe(true);
   expect((await readDurable('plugin-refresh') as any[])[0]).toMatchObject({ appId, attempted: true });
   expect(await completePluginRefresh({ id: request.id, appId, tools })).toBe(true);
+});
+it('waits out the previous tunnel client before handing out a refresh after the app starts', async () => {
+  setPluginRefreshTunnelGraceForTests(PLUGIN_REFRESH_TUNNEL_GRACE_MS);
+  publishPluginSurface('core', 'Chat On Steroids Core', '1', '', tools);
+  vi.advanceTimersByTime(130_000);
+  expect(await pendingPluginRefreshes()).toEqual([]);
+  expect(wake).not.toHaveBeenCalled();
+  vi.advanceTimersByTime(PLUGIN_REFRESH_TUNNEL_GRACE_MS - 130_000);
+  expect((await pendingPluginRefreshes()).map(row => row.surface)).toEqual(['core']);
 });
 it('hands out a refresh only after the surface tunnel has been live for its grace', async () => {
   // Measured 2026-09-27: a Refresh clicked ~4 s after the Desktop tunnel came up never reached

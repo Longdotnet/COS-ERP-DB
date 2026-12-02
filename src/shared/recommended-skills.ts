@@ -289,6 +289,29 @@ For each problem: element, impact, fix.
 5. **List risks and assumptions** with a mitigation for each.
 6. **Estimate roughly** and add a buffer; name who does what if more than one person is involved.
 7. End with the **first concrete step** that can start right away.
+`),
+  skill('reverse-engineer-anything', 'Reverse engineer anything',
+    'Use the connected REA plugin to inspect shipped binaries, packages, managed assemblies, Electron apps and runtime evidence with explicit provenance and limitations.',
+    `
+# Reverse engineer with REA
+
+Use this Skill when the answer depends on a shipped artifact, decompilation, package contents, runtime evidence or behavior that source code alone does not establish. For ordinary source-repository architecture work, use the repository tools directly.
+
+## Route the target
+
+1. If REA tools are unavailable, tell the user to install or enable **REA Reverse Engineering** in CoS Plugins. Do not run \`rea setup\`; CoS already owns the MCP connection.
+2. Call \`binary_session\` with an empty input when active-target/provider availability matters.
+3. For a managed .NET PE/CLI assembly, start with \`inspect_managed_artifact\`.
+4. For an Electron/JavaScript directory or ASAR, start with \`analyze_javascript_application\`.
+5. For a native binary or archive/package that uses the active-target workflow, call \`open_binary\`, then the focused inspection, search, trace or comparison tool that answers the question.
+6. Prefer a summary result first. Use \`inspect_analysis_view\` or a focused follow-up instead of repeating the same expensive analysis.
+
+## Evidence discipline
+
+- Preserve REA's Evidence identity, provider, subject digest, source locations and limitations in conclusions that depend on them.
+- Keep **observed**, **derived** and **inferred** claims distinct. Missing coverage means unknown, not absent.
+- Use retained Evidence and Unknown records to resolve gaps instead of inventing certainty.
+- Close owned target/debug sessions when the investigation is finished and no later step needs them.
 `)
 
 ];

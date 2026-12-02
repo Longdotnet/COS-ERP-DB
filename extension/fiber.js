@@ -144,25 +144,44 @@
    * every ask, and only those are ours: the other computer's calls run there, not here. Measured
    * 2026-10-04: the call path, `invocation.server` and `app_name` all carry the name as typed.
    */
+  const CONNECTOR_BRANDS = ['COS ERP DB', 'Chat On Steroids'];
   const PLAIN_APPS = ['COS ERP DB Core', 'COS ERP DB Desktop', 'COS ERP DB Plugins'];
+  const PREVIOUS_BRAND_APPS = ['Chat On Steroids Core', 'Chat On Steroids Desktop', 'Chat On Steroids Plugins'];
   const LEGACY_APPS = ['TobisComputer'];
-  const SUFFIXED_APP = /^COS ERP DB (Core|Desktop|Plugins) \([\p{L}\p{N} ._-]{1,32}\)$/u;
-  let OUR_APPS = [...PLAIN_APPS, ...LEGACY_APPS];
-  /** Takes the names an ask carries: three "COS ERP DB …" names, in core/desktop/plugins order. */
+  const SUFFIXED_APP = /^(COS ERP DB|Chat On Steroids) (Core|Desktop|Plugins) \([\p{L}\p{N} ._-]{1,32}\)$/u;
+  function connectorShape(name) {
+    if (typeof name !== 'string') return null;
+    for (const brand of CONNECTOR_BRANDS) {
+      for (const word of ['Core', 'Desktop', 'Plugins']) {
+        if (name === `${brand} ${word}`) return { brand, word, suffix: '' };
+      }
+    }
+    const match = SUFFIXED_APP.exec(name);
+    if (!match) return null;
+    return { brand: match[1], word: match[2], suffix: name.slice((match[1] + ' ' + match[2]).length) };
+  }
+  function connectorBrandAlias(name) {
+    const shape = connectorShape(name);
+    if (!shape) return null;
+    const brand = shape.brand === 'COS ERP DB' ? 'Chat On Steroids' : 'COS ERP DB';
+    return `${brand} ${shape.word}${shape.suffix}`;
+  }
+  let activeConnectorBrand = 'COS ERP DB';
+  let OUR_APPS = [...PLAIN_APPS, ...PREVIOUS_BRAND_APPS, ...LEGACY_APPS];
+  /** Takes this install's three connector names, current brand or the pre-fork brand. */
   function adoptAppNames(names) {
     if (!Array.isArray(names) || names.length !== 3) return;
     const words = ['Core', 'Desktop', 'Plugins'];
-    for (let at = 0; at < 3; at++) {
-      const name = names[at];
-      if (typeof name !== 'string' || (name !== PLAIN_APPS[at] && SUFFIXED_APP.exec(name)?.[1] !== words[at])) return;
-    }
-    OUR_APPS = [...names, ...LEGACY_APPS];
+    const shapes = names.map(connectorShape);
+    if (shapes.some((shape, at) => !shape || shape.word !== words[at]) ||
+        new Set(shapes.map(shape => shape.brand)).size !== 1) return;
+    activeConnectorBrand = shapes[0].brand;
+    OUR_APPS = [...names, ...names.map(connectorBrandAlias).filter(Boolean), ...LEGACY_APPS];
   }
   /** The Plugins connector of any computer: it only sets that connector's larger action limits. */
   function pluginsConnectorName(name) {
-    return name === PLAIN_APPS[2] || SUFFIXED_APP.exec(typeof name === 'string' ? name : '')?.[1] === 'Plugins';
+    return connectorShape(name)?.word === 'Plugins';
   }
-
   /**
    * This install's proven connector apps ({ surface, appId, linkId, name }), from the app's
    * status (connector-identity.ts). ChatGPT keeps an app's `asdk_app_…` and `link_…` ids when the
@@ -186,6 +205,18 @@
   /** This install's Plugins connector, by name or (after a rename) by its proven app id. */
   function pluginsConnectorApp(name, appId) {
     return pluginsConnectorName(name) || (typeof appId === 'string' && OUR_APP_IDS.some(app => app.surface === 'plugins' && app.appId === appId));
+  }
+  function ownConnectorToolLimit(name, appId) {
+    const shape = connectorShape(name);
+    let surface = shape?.word;
+    if (!surface && typeof appId === 'string') {
+      const proven = OUR_APP_IDS.filter(app => app.appId === appId);
+      const surfaces = new Set(proven.map(app => app.surface));
+      if (surfaces.size === 1) surface = { core: 'Core', desktop: 'Desktop', plugins: 'Plugins' }[[...surfaces][0]];
+    }
+    const brand = shape?.brand || activeConnectorBrand;
+    if (brand === 'Chat On Steroids') return surface === 'Desktop' ? 33 : 17;
+    return 64;
   }
   /** `/asdk_app_…/link_…/tool` → the app id, or null. */
   function appIdOf(resource) {
@@ -3114,10 +3145,8 @@
     // aliases catch up with a rename. This sets only the read bound, never refresh authority.
     const surface = refresh?.appId === appId && SURFACES.includes(refresh.surface) ? refresh.surface : null;
     const externalPlugins = surface ? surface === 'plugins' : pluginsConnectorApp(connector.name, connector.id);
-    // A sanity bound, not a catalog: the app's own Core and Desktop declare a few dozen tools at most
-    // (Windows Desktop 24 in 2.1.44, which the old bound of 16 refused, #1763); Plugins holds every
-    // enabled external plugin's tools. A test keeps 64 above what Core and Desktop declare.
-    if ((!connector.actions.length && !externalPlugins) || connector.actions.length > (externalPlugins ? 257 : 64)) return null;
+    const toolLimit = externalPlugins ? 257 : ownConnectorToolLimit(connector.name, connector.id);
+    if ((!connector.actions.length && !externalPlugins) || connector.actions.length > toolLimit) return null;
     const budget = { bytes: PLUGIN_SCHEMA_READ_BYTES, nodes: 20000 };
     // Measured 2026-09-27: this page sends `description_model: ""` rather than null, so `??`
     // read every declaration as empty and no refresh could ever match the published schema.
@@ -3163,7 +3192,8 @@
         if (observedActions) return null;
         observedActions = props.actions;
         const externalPlugins = pluginsConnectorApp(props.connector.name, props.connector.id);
-        if ((!props.actions.length && !externalPlugins) || props.actions.length > (externalPlugins ? 257 : 64) || typeof props.connector.name !== 'string') return null;
+        const toolLimit = externalPlugins ? 257 : ownConnectorToolLimit(props.connector.name, props.connector.id);
+        if ((!props.actions.length && !externalPlugins) || props.actions.length > toolLimit || typeof props.connector.name !== 'string') return null;
         const budget = { bytes: PLUGIN_SCHEMA_READ_BYTES, nodes: 20000 };
         const tools = props.actions.map(action => ({ name: action.name, description: copySchema(action.description_model ?? action.description, budget), inputSchema: copySchema(action.params, budget) }));
         if (tools.some(tool => !NAME.test(tool.name) || typeof tool.description !== 'string' || !tool.inputSchema || tool.inputSchema.type !== 'object') ||

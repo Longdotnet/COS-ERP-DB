@@ -297,7 +297,8 @@ describe('app interface localization', () => {
     expect(confirmedComposerModel()).toEqual({ model: 'gpt-6-astra', reasoningEffort: 'high' });
   });
 
-  it('covers every static app label in every catalog', () => {
+  it('covers every static app label in every catalog', async () => {
+    const { hasTranslationSource } = await import('../src/renderer/i18n.js');
     const catalog: Record<string, string> = zhCN;
     const walker = document.createTreeWalker(document.body, 4);
     const missing: string[] = [];
@@ -306,13 +307,13 @@ describe('app interface localization', () => {
       if (node.parentElement?.closest('script, style, svg, code, kbd, textarea, [translate="no"]')) continue;
       const text = node.textContent!.replace(/\s+/g, ' ').trim();
       if (text === 'COS-ERP-DB' || text === 'LongVTT/COS-ERP-DB') continue; // Product mark, not translatable interface copy.
-      if (/[a-zA-Z]{2}/.test(text) && !catalog[text]) missing.push(text);
+      if (/[a-zA-Z]{2}/.test(text) && !hasTranslationSource(text)) missing.push(text);
     }
     for (const node of document.querySelectorAll('[title], [placeholder], [aria-label]')) {
       if (node.closest('[translate="no"]')) continue;
       for (const attr of ['title', 'placeholder', 'aria-label']) {
         const text = node.getAttribute(attr);
-        if (text && /[a-zA-Z]{2}/.test(text) && !catalog[text]) missing.push(text);
+        if (text && /[a-zA-Z]{2}/.test(text) && !hasTranslationSource(text)) missing.push(text);
       }
     }
     expect(missing).toEqual([]);

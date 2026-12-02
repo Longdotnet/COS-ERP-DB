@@ -1,6 +1,6 @@
 /** Tab handles name one browser incarnation, never the selected/foreground tab. */
-export const BROWSER_READ_TOOLS = ['browser_tabs', 'browser_snapshot', 'browser_screenshot', 'browser_console', 'browser_network'] as const;
-export const BROWSER_WRITE_TOOLS = ['browser_navigate', 'browser_action', 'browser_evaluate'] as const;
+export const BROWSER_READ_TOOLS = ['browser_tabs', 'browser_snapshot', 'browser_find', 'browser_screenshot', 'browser_console', 'browser_network'] as const;
+export const BROWSER_WRITE_TOOLS = ['browser_navigate', 'browser_action', 'browser_fill_form', 'browser_evaluate'] as const;
 export const BROWSER_TOOLS = [...BROWSER_READ_TOOLS, ...BROWSER_WRITE_TOOLS] as const;
 export type BrowserTool = (typeof BROWSER_TOOLS)[number];
 
@@ -30,5 +30,5 @@ export interface BrowserResult {
 /** Tabs lifecycle contains both observation/custody and page mutations. */
 export function browserToolWrites(tool: BrowserTool, args: Record<string, unknown>): boolean {
   return (BROWSER_WRITE_TOOLS as readonly string[]).includes(tool) ||
-    (tool === 'browser_tabs' && ['new', 'close'].includes(String(args.action)));
+    (tool === 'browser_tabs' && ['new', 'watch', 'close'].includes(String(args.action)));
 }

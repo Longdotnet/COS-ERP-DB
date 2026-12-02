@@ -6,6 +6,10 @@
  * Optional tunnel failures stay on their own Settings cards and cannot fail Core.
  */
 
+import { app } from 'electron';
+import { execFileSync } from 'node:child_process';
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
 import { loadKeptPort, loadSurfaceTokens, rememberSurfaceTokens } from './mcp/persistent-paths.js';
 import { connectorProof } from './connector-proof.js';
 import type { ConnectionState, ConnectionStatus, SurfaceStatus, TunnelSettings } from '../shared/types.js';
@@ -25,6 +29,36 @@ import { publishPluginSurface, unpublishPluginSurface, pluginRefreshPublications
 import { pluginManager } from './plugins/manager.js';
 
 let endpoint: McpEndpoint | null = null;
+// Codex runs as a local MCP client, outside the Secure Tunnel product surface. Publish
+// the current loopback endpoint through a user-local file so its stdio adapter can
+// discover the rotating port/path without copying a secret URL into Codex config.
+function codexEndpointFile(): string | null {
+  const appData = app?.getPath?.('appData');
+  return appData ? path.join(appData, 'COS-ERP-DB-Codex', 'endpoint.json') : null;
+}
+async function publishCodexEndpoint(url?: string): Promise<void> {
+  try {
+    const endpointFile = codexEndpointFile();
+    if (!endpointFile) return;
+    if (url) {
+      const directory = path.dirname(endpointFile);
+      await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+      if (process.platform === 'win32') {
+        const account = `${process.env.USERDOMAIN ? `${process.env.USERDOMAIN}\\` : ''}${process.env.USERNAME ?? ''}`;
+        if (!account.trim()) throw new Error('Cannot identify the Windows account for endpoint-file ACLs');
+        execFileSync('icacls.exe', [directory, '/reset'], { stdio: 'ignore' });
+        execFileSync('icacls.exe', [directory, '/inheritance:r', '/grant:r', `${account}:(OI)(CI)F`, 'SYSTEM:(OI)(CI)F', 'BUILTIN\\Administrators:(OI)(CI)F'], { stdio: 'ignore' });
+      } else {
+        await fs.chmod(directory, 0o700);
+      }
+      await fs.writeFile(endpointFile, JSON.stringify({ url, updatedAt: Date.now() }), { encoding: 'utf8', mode: 0o600 });
+    } else {
+      await fs.rm(endpointFile, { force: true });
+    }
+  } catch (error) {
+    logWarn(`Codex MCP endpoint ${url ? 'publish' : 'cleanup'} failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
 /** Retain custody while draining so final shutdown can bound that same stop. */
 let drainingEndpoint: McpEndpoint | null = null;
 let pendingDisconnect: Promise<void> | null = null;
@@ -432,6 +466,7 @@ async function connectImpl(current: () => boolean = () => true): Promise<void> {
       return;
     }
     endpoint = startedEndpoint;
+    await publishCodexEndpoint(endpoint.url);
     if (generation !== connectionGeneration) {
       await disconnectImpl();
       return;
@@ -683,6 +718,7 @@ async function disconnectResources(endpointForceAfterMs?: number): Promise<void>
       drainingEndpoint = null;
     }
   }
+  await publishCodexEndpoint();
   for (const { handle } of optionalTunnels.values()) await handle?.stop().catch(() => {});
   optionalTunnels.clear();
   if (tunnel) {
