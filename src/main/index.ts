@@ -1,3 +1,4 @@
+import { appBrand, refreshNativeBrand } from './app-brand.js';
 import { closeRemoteSessions } from './remote/ssh.js';
 import { sendDesktopInput, stopInputStartup } from './session/start-input.js';
 import { steerFromTelegram } from './telegram-steer.js';
@@ -50,6 +51,7 @@ import { flushSessions, getSession, getSessionOrNullIfMissing, initSessionStore,
 import { runDueSchedules, safeFailureReason, type RunnerDeps } from './scheduled-runs.js';
 import { deliveryProof, enqueueInput, listInputs } from './session/input.js';
 import { createTurnNotifier } from './turn-notifications.js';
+import { clickFinishedChatNotification, finishedNoticeRetention } from './finished-notification-click.js';
 import { DEFAULT_RECORDING_STORAGE_GIB } from '../shared/session.js';
 import { initSkillsPath } from './skills.js';
 import { initUvRuntime } from './plugins/uv-runtime.js';
@@ -131,6 +133,8 @@ import { loadedCosBrowser, onCosBrowserLoaded, syncCosBrowser } from './cos-brow
 import {
   applyLoginStartup,
   isBackgroundLaunch,
+  closeActionForWindow,
+  createTrayRecovery,
   createWindowActivationGate,
   ownsAppRuntime,
   registerNativeWindowActivation,
@@ -138,6 +142,7 @@ import {
   shouldBeginAppBootstrap,
   shouldQuitOnWindowAllClosed
 } from './window-lifecycle.js';
+import { linuxTrayReachable } from './linux-tray.js';
 import { trayGuidArgsForPlatform, trayImageSpec } from './tray-image.js';
 import { browserWindowIconPath } from './window-icon.js';
 import { approvedChatGptImageRequest, RENDERER_CONTENT_SECURITY_POLICY } from './renderer-csp.js';
@@ -156,6 +161,10 @@ const MAIN_TEXTS_STATE = 'main-texts';
 let window: BrowserWindow | null = null;
 let savedWindowBounds: unknown = null;
 let tray: Tray | null = null;
+/** Linux only: whether a StatusNotifier watcher owns its bus name, read once the tray exists; null until then or when unknown. */
+let linuxTrayVisible: boolean | null = null;
+/** Linux only: the window was hidden before the tray check answered, so a later "no tray" has to bring it back. */
+const trayRecovery = createTrayRecovery();
 let quitting = false;
 let shutdownStarted = false;
 let shutdownComplete = false;
@@ -163,7 +172,7 @@ const usageWarmup = new AbortController();
 
 // The fork deliberately runs beside the installed upstream app. Configure Electron identity and
 // userData before acquiring the single-instance lock so the two products never compete for either.
-const cosErpDbIdentity = configureCosErpDbIdentity(app);
+configureCosErpDbIdentity(app);
 
 // One instance only: two copies would fight over the tunnel and the config file.
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
@@ -203,7 +212,7 @@ function createWindow(): void {
     ...(process.platform === 'darwin' ? { titleBarStyle: 'hidden' as const, titleBarOverlay: true } : {}),
     // Painted before the renderer loads, so a dark window never flashes white.
     backgroundColor: windowBackgroundForTheme(shownTheme(getConfig().ui.theme), getConfig().ui.appearance),
-    title: cosErpDbIdentity.displayName,
+    title: mainText(appBrand.displayName),
     webPreferences: {
       zoomFactor: UI_BASE_ZOOM,
       preload: path.join(__dirname, '../preload/index.js'),
@@ -276,9 +285,20 @@ function createWindow(): void {
   window.webContents.on('will-attach-webview', (event) => event.preventDefault());
 
   window.on('close', (event) => {
-    if (!quitting && getConfig().ui.minimizeToTray) {
+    const action = closeActionForWindow({ platform: process.platform, minimizeToTray: getConfig().ui.minimizeToTray, quitting, trayReachable: linuxTrayVisible });
+    if (action !== 'close') {
       event.preventDefault();
-      window?.hide();
+      if (action === 'minimize') {
+        logInfo('window: minimized instead of hidden, because no system tray is reachable on this desktop');
+        window?.minimize();
+      } else {
+        if (process.platform === 'linux') {
+          // Say why it was hidden: a tray was found, or the check had not answered or could not tell.
+          logInfo(`window: hidden to the tray (tray ${linuxTrayVisible === null ? 'status unknown' : 'reachable'})`);
+          if (linuxTrayVisible === null) trayRecovery.hiddenBeforeAnswer();
+        }
+        window?.hide();
+      }
     }
   });
 
@@ -317,6 +337,7 @@ function showWindow(): void {
   // below additionally protects the long pre-window startup interval, while this invariant makes
   // a direct caller harmless once `before-quit` has started.
   if (quitting) return;
+  trayRecovery.shown();
   if (!window) {
     createWindow();
     return;
@@ -341,11 +362,20 @@ setFinishNotifier((title, body, sessionId, turnId) => {
   const notice = new Notification({ title: shown(title), body: shown(body), actions: [
     { type: 'button', text: mainText('Send Automatic Goal') }, { type: 'button', text: mainText('Write Directly') }
   ] });
-  notice.on('click', write);
+  notice.on('click', () => clickFinishedChatNotification(process.platform, {
+    openAppChat: write,
+    openBrowserChat: async () => {
+      logInfo('finish notice: clicked; requesting the recorded browser chat');
+      await openSessionChat(sessionId);
+      logInfo('finish notice: browser reveal request dispatched (window focus not confirmed)');
+    },
+    onBrowserFailure: error => logWarn(`finish notice: browser activation failed (${safeFailureReason(error)})`)
+  }));
   notice.on('action', (details) => {
     if (details.actionIndex === 0) void requestSessionFinishGoal(sessionId, turnId).catch(error => logWarn(`Finish goal: ${error.message}`));
     else if (details.actionIndex === 1) write();
   });
+  finishedNoticeRetention.retain(notice);
   notice.show();
   return true;
 });
@@ -414,7 +444,7 @@ function refreshTray(): void {
   const label = mainText(connected ? 'Connected' : offline ? (getStatus().offlineCause === 'service' ? 'OpenAI outage' : 'No internet') : 'Not connected');
   tray.setImage(trayIcon(running));
   // Not lowercased: that would break translated nouns ("Keine Internetverbindung").
-  tray.setToolTip(`${cosErpDbIdentity.displayName} — ${label}`);
+  tray.setToolTip(`${mainText(appBrand.displayName)} — ${label}`);
   const cosBrowser = loadedCosBrowser();
   tray.setContextMenu(
     Menu.buildFromTemplate([
@@ -491,6 +521,8 @@ void app.whenReady().then(async () => {
   startupTiming.restore(await readDurable<unknown>(STARTUP_STATE));
   savedWindowBounds = await readDurable<unknown>(WINDOW_BOUNDS_STATE);
   restoreMainTextTranslations(await readDurable<unknown>(MAIN_TEXTS_STATE));
+  refreshNativeBrand(window);
+  onMainTextsChange(() => refreshNativeBrand(window));
   await loadConnectorIdentity();
   if (windowActivation.isDisabled()) return;
   initControlApiPath(userData);
@@ -628,13 +660,22 @@ void app.whenReady().then(async () => {
     phone: event => { soundCue('finished', event.sessionId); void pushToPhone({ kind: 'finished', ...event }); },
     show: (title, body, sessionId) => {
       const notice = new Notification({ title, body });
-      notice.on('click', () => {
-        showWindow();
-        if (!window) return;
-        const target = window.webContents;
-        const open = (): void => { if (!target.isDestroyed()) target.send('session:write', sessionId); };
-        if (target.isLoadingMainFrame()) target.once('did-finish-load', open); else open();
-      });
+      notice.on('click', () => clickFinishedChatNotification(process.platform, {
+        openAppChat: () => {
+          showWindow();
+          if (!window) return;
+          const target = window.webContents;
+          const open = (): void => { if (!target.isDestroyed()) target.send('session:write', sessionId); };
+          if (target.isLoadingMainFrame()) target.once('did-finish-load', open); else open();
+        },
+        openBrowserChat: async () => {
+          logInfo('turn notice: clicked; requesting the recorded browser chat');
+          await openSessionChat(sessionId);
+          logInfo('turn notice: browser reveal request dispatched (window focus not confirmed)');
+        },
+        onBrowserFailure: error => logWarn(`turn notice: browser activation failed (${safeFailureReason(error)})`)
+      }));
+      finishedNoticeRetention.retain(notice);
       notice.show();
     }
   });
@@ -844,6 +885,14 @@ void app.whenReady().then(async () => {
   registerNativeWindowActivation(app, windowActivation.request);
 
   tray = new Tray(trayIcon(false), ...trayGuidArgsForPlatform());
+  if (process.platform === 'linux') void linuxTrayReachable().then(reachable => {
+    linuxTrayVisible = reachable;
+    const recover = trayRecovery.answered({ reachable, windowAlive: !!window && !window.isDestroyed(), quitting });
+    if (recover === 'minimize' && window) {
+      logInfo('window: brought back minimized, because it was closed before the tray check and no system tray is reachable');
+      window.show(); window.minimize();
+    }
+  });
   tray.on('click', windowActivation.request);
   refreshTray();
   onStatusChange(refreshTray);

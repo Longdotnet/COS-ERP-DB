@@ -1273,6 +1273,19 @@ describe('one browser maintenance flight per desktop outbox publication', () => 
     expect(h.update).not.toHaveBeenCalled();
     expect(h.remove).not.toHaveBeenCalled();
   });
+  it.each(['owned', 'wrong owner', 'incognito', 'existing', 'oversized'])('forwards only bounded fresh-chat catalog evidence (%s)', async kind => {
+    const h = await worker([]);
+    const tab = { id: 7, url: kind === 'existing' ? `https://chatgpt.com/c/${secondId}` : `https://chatgpt.com/?cos-input=${firstId}`, incognito: kind === 'incognito' };
+    h.tabs.push(tab);
+    const sender = { tab, documentId: 'selection-page', frameId: 0, url: tab.url };
+    const source = await h.authorizeDocument(sender, { navigationEpoch: 1 });
+    const selectionCatalog = [{ id: 'example', label: kind === 'oversized' ? 'x'.repeat(12001) : 'Example', efforts: ['high'] }];
+    await h.desktopInput({ id: firstId, owner: kind === 'wrong owner' ? '7:other:1' : '7:selection-page:1',
+      conversationId: kind === 'existing' ? secondId : null, authorize: true, selectionCatalog }, sender, source);
+    const call = h.fetch.mock.calls.find(([url]) => new URL(String(url)).pathname === '/input/claim');
+    expect(call).toBeTruthy();
+    expect(JSON.parse(String(call?.[1]?.body)).selectionCatalog).toEqual(kind === 'owned' ? selectionCatalog : undefined);
+  });
   it('keeps catalog discovery minimized and unfocused even when foreground chats are preferred', async () => {
     const h = await worker([]);
     await h.inspectModels({ nonce: firstId, expiresAt: Date.now() + 30000 }, false);
@@ -1294,7 +1307,9 @@ describe('one browser maintenance flight per desktop outbox publication', () => 
     expect(h.windows.update).toHaveBeenCalledWith(80, { state: 'minimized', focused: false });
     expect(h.windows.update).toHaveBeenCalledTimes(1);
     expect(h.update).toHaveBeenCalledWith(1, { autoDiscardable: false });
-    expect(String(h.create.mock.calls[0]?.[0]?.url)).toContain('model=gpt-5.6-sol&reasoning_effort=medium');
+    // A requested level rides alone: a model param beside it makes ChatGPT revert the level at picker close.
+    expect(String(h.create.mock.calls[0]?.[0]?.url)).toContain('reasoning_effort=medium');
+    expect(String(h.create.mock.calls[0]?.[0]?.url)).not.toContain('model=');
     await h.maintain();
     expect(h.create).toHaveBeenCalledTimes(1);
   });

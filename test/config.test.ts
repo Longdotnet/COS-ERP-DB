@@ -80,6 +80,22 @@ describe('settings migration', () => {
     }]);
   });
 
+  it('defaults unattributed notice suppression to off and preserves an explicit choice', async () => {
+    const fresh = defaultConfig();
+    expect(fresh.mcp.suppressUnattributedNotices).toBe(false);
+    const { suppressUnattributedNotices: _, ...legacyMcp } = fresh.mcp;
+    await fs.writeFile(path.join(dir, 'config.json'), JSON.stringify({ ...fresh, mcp: legacyMcp }), 'utf8');
+    expect((await loadConfig()).mcp.suppressUnattributedNotices).toBe(false);
+    await fs.writeFile(path.join(dir, 'config.json'), JSON.stringify({
+      ...fresh, mcp: { ...fresh.mcp, suppressUnattributedNotices: 'yes' }
+    }), 'utf8');
+    expect((await loadConfig()).mcp.suppressUnattributedNotices).toBe(false);
+    for (const suppressUnattributedNotices of [true, false]) {
+      await saveConfig({ ...fresh, mcp: { ...fresh.mcp, suppressUnattributedNotices } });
+      expect((await loadConfig()).mcp.suppressUnattributedNotices).toBe(suppressUnattributedNotices);
+    }
+  });
+
   it('defaults missing or damaged Linux Desktop opt-in to off, but retains an explicit true across reload', async () => {
     const fresh = defaultConfig();
     expect(fresh.ui.linuxDesktopEnabled).toBe(false);
@@ -1431,5 +1447,19 @@ it('logs a damaged saved chat style without its text, and nothing for an absent 
   await loadConfig();
   expect(warn.mock.calls.filter(call => String(call[0]).includes('chatPersonality'))).toEqual([]);
   warn.mockRestore();
+});
+
+
+it('defaults the manual Web title check off for new, old and damaged settings', async () => {
+  const fresh = defaultConfig();
+  expect(Reflect.get(fresh.sessions, 'checkWebChatTitles')).toBe(false);
+  const legacy = { ...fresh.sessions };
+  Reflect.deleteProperty(legacy, 'checkWebChatTitles');
+  for (const sessions of [legacy, { ...legacy, checkWebChatTitles: 'true' }]) {
+    await fs.writeFile(path.join(dir, 'config.json'), JSON.stringify({ ...fresh, sessions }), 'utf8');
+    expect(Reflect.get((await loadConfig()).sessions, 'checkWebChatTitles')).toBe(false);
+  }
+  const { getLog } = await import('../src/main/logger.js');
+  expect(getLog().map(entry => entry.message)).toContain('config: repaired invalid Web title check setting (defaulted to off)');
 });
 

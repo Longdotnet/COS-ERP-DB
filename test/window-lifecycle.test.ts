@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
+import { mainText } from '../src/main/main-texts.js';
 import {
   applyLoginStartup,
   isBackgroundLaunch,
@@ -21,12 +22,12 @@ describe('native window activation', () => {
     let options: Record<string, unknown> | undefined;
     vm.runInNewContext(constructor, {
       BrowserWindow: function (value: Record<string, unknown>) { options = value; },
-      layout: {}, icon: null, process: { platform },
-      cosErpDbIdentity: { displayName: 'COS ERP DB' },
+      layout: {}, icon: null, process: { platform }, mainText, appBrand: { displayName: 'COS ERP DB Dev' },
       titleBarOverlayForTheme: () => ({}), windowBackgroundForTheme: () => '#181818', getConfig: () => ({ ui: { theme: 'dark' } }), shownTheme: (theme: string) => theme,
       UI_BASE_ZOOM: 1, path: { join: () => 'preload.js' }, __dirname: '/app'
     });
     expect(options?.fullscreenable).toBe(platform === 'darwin');
+    expect(options?.title).toBe('COS ERP DB Dev');
     expect(options?.webPreferences).toMatchObject({ sandbox: true, contextIsolation: true, nodeIntegration: false });
     // macOS and Windows draw the app's own top bar as the title bar; Linux keeps its native frame.
     expect(options?.titleBarStyle).toBe(platform === 'linux' ? undefined : 'hidden');
@@ -43,8 +44,10 @@ describe('native window activation', () => {
       restore: () => operations.push('restore'),
       show: () => operations.push('show'), focus: () => operations.push('focus') };
     const createWindow = vi.fn();
-    const context = vm.createContext({ window: native, quitting: false, createWindow });
+    const trayRecovery = { shown: vi.fn() };
+    const context = vm.createContext({ window: native, quitting: false, createWindow, trayRecovery });
     vm.runInContext(present + '\nshowWindow();', context);
+    expect(trayRecovery.shown, 'showing the window cancels a pending tray recovery').toHaveBeenCalledTimes(1);
     expect(operations.splice(0)).toEqual(['show', 'focus']);
     state.minimized = true;
     vm.runInContext('showWindow()', context);

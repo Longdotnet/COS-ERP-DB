@@ -72,6 +72,9 @@
 .skill-library-source .ico { --ico: 13px; --glyph: 13px; }
 .skill-library-source.is-current .ico { color: var(--green); }
 .skill-library-source.is-error .ico { color: var(--red); }
+.skill-library-card.is-disabled .plugin-card-title h2 { color: var(--ink); }
+.skill-library-card.is-disabled .plugin-card-title p { color: var(--soft); }
+.skill-library-disabled { color: var(--soft); }
 .skill-library-update { display: inline-flex; align-items: center; gap: 5px; padding: 0; border: 0; background: transparent; color: var(--accent); font: inherit; font-weight: 600; cursor: pointer; }
 .skill-library-update:hover { text-decoration: underline; text-underline-offset: 3px; }
 .skill-source-url { margin: 10px 0 0; color: var(--soft); font-size: calc(11px * var(--text-scale, 1)); overflow-wrap: anywhere; user-select: text; }
@@ -596,6 +599,9 @@ code {
 .row-menu-item > .ico { --ico: 15px; flex: none; color: var(--soft); }
 .row-menu-item.is-danger, .row-menu-item.is-danger > .ico { color: var(--red); }
 .row-menu-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row-menu-text { display: grid; flex: 1; min-width: 0; }
+.row-menu-description { margin-top: 2px; color: var(--soft); font-size: calc(12px * var(--text-scale, 1)); overflow-wrap: anywhere; }
+.row-menu-description:empty { display: none; }
 .row-menu-gap { flex: none; width: 15px; }
 .row-menu-item > .row-menu-chevron, .row-menu-item > .row-menu-check { --ico: 13px; margin-inline-start: auto; color: var(--faint); }
 .row-menu-separator { height: 1px; margin: 4px 6px; background: var(--line); }
@@ -2258,6 +2264,8 @@ details.connector[open] > summary::before { rotate: 90deg; }
 .setup-rail-mark .ico { display: none; --ico: 15px; translate: 0 -1px; }
 .setup-rail-ready .setup-rail-mark::before { content: none; }
 .setup-rail-ready .setup-rail-mark .ico { display: inline-flex; }
+/* A label is shown whole or kept off screen, never cut to four letters; off screen it still names its step (setup-rail-fit.ts). */
+.setup-rail.is-compact .setup-rail-label { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); }
 .setup-rail-label { max-width: 100%; overflow: hidden; font-size: calc(12px * var(--text-scale, 1)); font-weight: 550; text-overflow: ellipsis; white-space: nowrap; }
 .setup-rail button:hover .setup-rail-mark { border-color: var(--accent-edge); color: var(--ink); }
 .setup-rail button:hover .setup-rail-label { color: var(--ink); }
@@ -2305,7 +2313,6 @@ details.connector[open] > summary::before { rotate: 90deg; }
 @media (max-width: 760px) {
   .setup-track { flex-direction: column; align-items: stretch; gap: 4px; }
   .setup-track .setup-progress { margin: 0; }
-  .setup-rail-label { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   .wizard > .step.is-open { animation: none; }
@@ -3102,6 +3109,7 @@ input[readonly] {
   white-space: normal;
   line-height: calc(1.5 * var(--line-spacing, 1));
 }
+.msg.rich:has(.markdown-dil-grid-standalone),
 .msg.rich:has(.markdown-dil-photo-row) { container: message-content / inline-size; }
 
 /* Plain messages keep independent bidi paragraphs, including mixed-language pastes.
@@ -3190,11 +3198,20 @@ input[readonly] {
 }
 .msg.rich .markdown-dil-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(var(--markdown-dil-columns, 2), minmax(0, 1fr));
   column-gap: 18px;
   row-gap: 14px;
 }
 .msg.rich .markdown-dil-grid-item { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.msg.rich .markdown-dil-grid-columns-3 { --markdown-dil-columns: 3; }
+.msg.rich .markdown-dil-grid-columns-4 { --markdown-dil-columns: 4; }
+.msg.rich .markdown-dil-grid-standalone > .markdown-dil-grid-item > .markdown-dil-bordered {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
 .msg.rich .markdown-dil-grid-item > .markdown-dil-text:first-child {
   color: var(--soft);
   font-size: calc(12px * var(--text-scale, 1));
@@ -3219,12 +3236,15 @@ input[readonly] {
   font-weight: 750;
   line-height: 1;
 }
+.msg.rich .markdown-dil-grid-standalone > .markdown-dil-grid-item > .markdown-dil-bordered,
 .msg.rich .markdown-dil-panel {
   border: 1px solid var(--line);
   border-radius: var(--r-md);
   background: var(--card);
   color: var(--ink);
   padding: 12px;
+}
+.msg.rich .markdown-dil-panel {
   max-width: 100%;
   min-width: 0;
   display: flex;
@@ -4726,11 +4746,14 @@ nav button:hover, nav button.is-sel { background: var(--hover); color: var(--ink
   .composer-primary-controls { gap: 1px; }
   .composer #composerSettings > summary { gap: 4px; padding-inline: 6px; }
   .composer #createPlan { gap: 4px; padding-inline: 6px; }
-  .composer #modelMenu { max-width: 112px; }
+  /* The button takes the room its label needs; the controls to its left keep their own width (2026-11-27 audit:
+     it was held to 112 px and 84 px and read "GPT-6 · …" with hundreds of pixels free in the row). */
+  .composer { grid-template-columns: minmax(min-content, 1fr) auto minmax(0, auto) 36px; }
+  .composer #modelMenu { max-width: 100%; }
   .composer #modelMenu > summary { gap: 3px; padding-inline: 5px; }
 }
 @container chat-session (max-width: 520px) {
-  .composer { width: calc(100% - 24px); padding-inline: 8px; gap: 3px; grid-template-columns: minmax(0, 1fr) auto minmax(0, 84px) 36px; }
+  .composer { width: calc(100% - 24px); padding-inline: 8px; gap: 3px; grid-template-columns: minmax(min-content, 1fr) auto minmax(0, auto) 36px; }
   .composer-primary-controls { gap: 0; }
   .composer #attachmentMenu > summary,
   .composer #composerSettings > summary,
@@ -4740,7 +4763,7 @@ nav button:hover, nav button.is-sel { background: var(--hover); color: var(--ink
   #createPlan > span,
   #contextMeterCompact { display: none; }
   .composer #contextMeterButton { width: 28px; padding: 0; }
-  .composer #modelMenu { width: 84px; max-width: 84px; }
+  .composer #modelMenu { width: auto; max-width: 100%; }
   .composer #modelMenu > summary { gap: 2px; padding-inline: 4px; }
 }
 
@@ -4846,11 +4869,21 @@ select option::checkmark { order: 1; margin-inline-start: auto; color: var(--ink
 .generated-image-frame img { width: 100%; height: 100%; object-fit: contain; display: block; }
 .generated-image-frame .meta { margin: 0; padding: 12px; text-align: center; }
 .generated-image-frame.is-unavailable .meta { padding: 0; }
-.image-storage-dialog { width: min(460px, calc(100vw - 32px)); max-height: calc(100vh - 32px); overflow: auto; margin: auto; padding: 22px; border: 1px solid var(--line); border-radius: 14px; background: var(--card); color: var(--ink); }
+.image-storage-dialog { width: min(500px, calc(100vw - 32px)); max-height: calc(100vh - 32px); overflow: auto; margin: auto; padding: 24px; border: 1px solid var(--edge); border-radius: var(--r-xl); background: var(--card); color: var(--ink); box-shadow: 0 24px 90px #0006; }
 .image-storage-dialog::backdrop { background: #0009; }
-.image-storage-dialog h3 { margin: 0 0 12px; }
-.image-storage-dialog p { line-height: 1.5; }
-.image-storage-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 18px 0; }
+.image-storage-dialog h3 { margin: 0 0 14px; font-size: calc(17px * var(--text-scale, 1)); font-weight: 600; }
+.image-storage-summary { margin: 0 0 14px; padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--sunk); }
+.image-storage-global-status { margin: 0; font-size: calc(13px * var(--text-scale, 1)); font-weight: 600; color: var(--ink); line-height: 1.45; }
+.image-storage-chat-status,
+.image-storage-last-cleanup { margin: 4px 0 0; font-size: calc(12.5px * var(--text-scale, 1)); line-height: 1.45; }
+.image-storage-note { margin: 0 0 10px; color: var(--soft); font-size: calc(13px * var(--text-scale, 1)); line-height: 1.5; }
+.image-storage-actions { display: grid; gap: 14px; margin: 16px 0 0; }
+.image-storage-action-group + .image-storage-action-group { padding-top: 12px; border-top: 1px solid var(--line); }
+.image-storage-group-label { margin: 0 0 6px; color: var(--ink); font-size: calc(12px * var(--text-scale, 1)); font-weight: 600; }
+.image-storage-action-buttons { display: flex; flex-wrap: wrap; gap: 4px 8px; }
+.image-storage-action-buttons .btn-quiet { min-height: 32px; max-width: 100%; padding: 5px 8px; border-radius: 4px; color: var(--soft); white-space: normal; overflow-wrap: anywhere; text-align: start; }
+.image-storage-action-buttons .btn-quiet:hover:not(:disabled) { color: var(--ink); }
+.image-storage-close { display: flex; width: fit-content; min-height: 36px; margin: 18px 0 0 auto; padding-inline: 18px; border-radius: var(--r-md); border-color: var(--edge); }
 @media (max-width: 480px) { .generated-image-gallery { gap: 8px; } .generated-image-frame.is-unavailable { padding: 10px 6px; } }
 
 .model-menu .model-reload { width: 32px; height: 32px; min-height: 32px; padding: 7px; justify-content: center; align-self: start; color: var(--soft); }
@@ -6166,5 +6199,25 @@ select option::checkmark { order: 1; margin-inline-start: auto; color: var(--ink
 .turn-change[data-state='unchanged'] .turn-change-path { color: var(--faint); }
 .turn-change > .unified-diff { border-top: 1px solid var(--line); }
 .turn-change > .unified-diff > .meta { margin: 0; padding: 8px 10px; }
-.turn-changes-review { justify-self: start; }
+.turn-changes-actions { display: flex; flex-wrap: wrap; gap: 6px; justify-self: start; }
+.turn-changes-review, .turn-changes-restore { justify-self: start; }
 @media (prefers-reduced-motion: reduce) { .turn-changes-chevron { transition: none; } }
+
+/* A development build's badge beside the name. The warning tokens already follow both themes.
+   `.title span` sets its own size and colour for the header's second line, so the badge restates them there. */
+:is(.app-badge, .title .app-badge, .sidebar-brand .app-badge) {
+  display: inline-block;
+  flex: none;
+  margin-left: 7px;
+  padding: 1px 6px;
+  border: 1px solid var(--warn-line);
+  border-radius: 999px;
+  background: var(--warn-wash);
+  color: var(--warn-ink);
+  font-size: calc(9.5px * var(--text-scale, 1));
+  font-weight: 700;
+  letter-spacing: 0.07em;
+  line-height: 1.45;
+  vertical-align: middle;
+}
+.sidebar-brand .app-badge { margin-left: -4px; }

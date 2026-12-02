@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { Stats } from 'node:fs';
 import sharp from 'sharp';
 import { imageMime } from './fsops.js';
-import { logInfo } from './logger.js';
+import { logInfo, logWarn } from './logger.js';
 import { getConfig } from './config.js';
 import { listDirectoryLevel, LongLineReadError, readTextFile, statInfo } from './codex/read-backend.js';
 import { getProject, projectWorkspace } from './projects.js';
@@ -25,6 +25,53 @@ const MAX_PREVIEW_BYTES = 256 * 1024;
 const MAX_IMAGE_PREVIEW_BYTES = 5 * 1024 * 1024;
 const MAX_PDF_PREVIEW_BYTES = 20 * 1024 * 1024;
 const activeSaves = new Set<string>();
+// Use the catalog's canonical root before touching the project's filesystem. Disjoint projects
+// can progress independently; overlapping roots must still see each preceding publication.
+const entryMutations = new Map<string, { tail: Promise<unknown>; pending: number }>();
+const MAX_ENTRY_MUTATIONS = 32;
+// Resolve catalog identities in call order, but never await a filesystem mutation here.
+// Bound this admission stage too, including requests whose project id is not valid.
+const MAX_PENDING_ENTRY_MUTATIONS = 200 * MAX_ENTRY_MUTATIONS;
+let pendingEntryMutations = 0;
+let entryAdmissions: Promise<unknown> = Promise.resolve();
+function entryMutationBusy(): Error {
+  logInfo('project files: refused a create or rename because the pending operation limit was reached; retry after it drains');
+  return new Error('Too many file operations are in progress. Try again when they finish.');
+}
+
+function mutateEntries<T>(projectId: string, work: () => Promise<T>): Promise<T> {
+  if (pendingEntryMutations >= MAX_PENDING_ENTRY_MUTATIONS) return Promise.reject(entryMutationBusy());
+  pendingEntryMutations++;
+  const admitted = entryAdmissions.then(() => admitEntryMutation(projectId, work));
+  entryAdmissions = admitted.then(() => undefined, () => undefined);
+  return admitted.then(({ result }) => result).finally(() => { pendingEntryMutations--; });
+}
+
+async function admitEntryMutation<T>(projectId: string, work: () => Promise<T>): Promise<{ result: Promise<T> }> {
+  const project = await getProject(projectId);
+  if (!project) {
+    logInfo('project files: refused a create or rename because the project was not found');
+    throw new Error('Project not found');
+  }
+  if (project.remote) {
+    logInfo('project files: refused a create or rename because editing a server project is not supported');
+    throw new Error(SERVER_EDITS);
+  }
+  const key = nativePathIdentity(project.path);
+  const overlapping = [...entryMutations].filter(([root]) => isContained(root, key) || isContained(key, root));
+  const pending = overlapping.reduce((count, [, queue]) => count + queue.pending, 0);
+  if (pending >= MAX_ENTRY_MUTATIONS) throw entryMutationBusy();
+  if (pending) logInfo('project files: waiting for an earlier create or rename to finish');
+  const queue = entryMutations.get(key) ?? { tail: Promise.resolve(), pending: 0 };
+  queue.pending++;
+  const result = Promise.all(overlapping.map(([, earlier]) => earlier.tail)).then(work);
+  const settled = () => {
+    if (--queue.pending === 0) entryMutations.delete(key);
+  };
+  queue.tail = result.then(settled, settled);
+  entryMutations.set(key, queue);
+  return { result };
+}
 
 function sameFile(left: Stats, right: Stats): boolean {
   return left.dev === right.dev && left.ino === right.ino && left.size === right.size &&
@@ -128,11 +175,18 @@ export interface ProjectFileTarget {
   kind: ProjectFileKind;
 }
 
+// A backslash separates names only where a file name cannot contain one (Windows). On macOS and Linux it is an
+// ordinary character: splitting on it made `back\\slash.txt` look like a file in a folder `back` that does not exist.
+const NAME_SEPARATORS = process.platform === 'win32' ? /[\\/]/ : /\//;
+// Where a backslash is a separator, a leading one (or a drive letter, or a UNC prefix) is absolute; elsewhere only "/" is.
+const ABSOLUTE_PATH = process.platform === 'win32' ? /^(?:[/\\]|[A-Za-z]:[\\/]|\\\\)/ : /^\//;
+const NAME_FORBIDDEN = process.platform === 'win32' ? /[\\/\0]/ : /[/\0]/;
+
 function normaliseRelative(input: string): string {
   if (typeof input !== 'string' || input.length > 4096) throw new Error('Project path is invalid');
   if (input === '') return '';
-  if (/^(?:[/\\]|[A-Za-z]:[\\/]|\\\\)/.test(input)) throw new Error('Project paths must be relative');
-  const raw = input.split(/[\\/]/);
+  if (ABSOLUTE_PATH.test(input)) throw new Error('Project paths must be relative');
+  const raw = input.split(NAME_SEPARATORS);
   if (raw.some(segment => segment === '' || segment === '.' || segment === '..')) {
     throw new Error('Project path contains an invalid segment');
   }
@@ -141,7 +195,7 @@ function normaliseRelative(input: string): string {
 
 function leafName(input: string): string {
   if (typeof input !== 'string' || input.length < 1 || input.length > 255) throw new Error('Name is invalid');
-  if (input === '.' || input === '..' || /[\\/\0]/.test(input)) throw new Error('Name must be one file or folder name');
+  if (input === '.' || input === '..' || NAME_FORBIDDEN.test(input)) throw new Error('Name must be one file or folder name');
   return input;
 }
 
@@ -549,7 +603,12 @@ async function previewServerFile(projectId: string, target: { projectName: strin
   }
 }
 
-export async function createProjectEntry(
+export function createProjectEntry(projectId: string, relativeDirectory: string, nameInput: string,
+  kind: 'file' | 'directory'): Promise<ProjectFileMutationResult> {
+  return mutateEntries(projectId, () => createEntry(projectId, relativeDirectory, nameInput, kind));
+}
+
+async function createEntry(
   projectId: string,
   relativeDirectory: string,
   nameInput: string,
@@ -580,7 +639,11 @@ export async function createProjectEntry(
   return { projectId, path: relative, kind };
 }
 
-export async function renameProjectEntry(
+export function renameProjectEntry(projectId: string, relativePath: string, nameInput: string): Promise<ProjectFileMutationResult> {
+  return mutateEntries(projectId, () => renameEntry(projectId, relativePath, nameInput));
+}
+
+async function renameEntry(
   projectId: string,
   relativePath: string,
   nameInput: string
@@ -646,6 +709,12 @@ export async function saveProjectTextFile(
     try {
       staged = await handle.stat();
       await handle.writeFile(text, { encoding: 'utf8' });
+      // Fix creation-mode differences (e.g. umask) before publication. Matching modes need no
+      // chmod, so filesystems that do not support mode changes can still save unchanged modes.
+      // Windows chmod cannot represent POSIX modes and can change the read-only attribute instead.
+      if (process.platform !== 'win32' && (staged.mode & 0o777) !== (original.stat.mode & 0o777)) {
+        await handle.chmod(original.stat.mode & 0o777);
+      }
       await handle.sync();
     } finally { await handle.close(); }
     const latest = await textSnapshot(target);
@@ -654,7 +723,13 @@ export async function saveProjectTextFile(
     // There is no truncation of the original. Write/flush/rename failures retain its bytes.
     await fs.rename(temporary, target.real);
     staged = null;
-    return { preview: await previewProjectFile(projectId, relativePath) };
+    // Rename is the commit boundary. A later read must not report a successful write as failed
+    // or supply the old revision as though it could authorize the next save.
+    try { return { preview: await previewProjectFile(projectId, relativePath) }; }
+    catch {
+      logWarn('files: saved the file, but could not refresh its preview; reload before the next save');
+      return { preview: null };
+    }
   } finally {
     activeSaves.delete(key);
     if (staged) {

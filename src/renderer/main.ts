@@ -5,6 +5,8 @@ import { initBrowserSetup } from './setup-browser.js';
 import { currentLanguage, ui, uiText, t, tn, initLanguage, onLanguageChange, setLanguage, type Language } from './i18n.js';
 import { initSettingsBackup } from './settings-backup-dialog.js';
 import { initLayoutPreviews } from './layout-previews.js';
+import { applyAppBrand } from './app-brand.js';
+import { APP_DISPLAY_NAME } from '../shared/app-brand-name.js';
 import { workerName } from './agent-panel.js';
 import { primaryShiftShortcut, primaryShortcut } from './shortcuts.js';
 import { desktopAccessProblem, paintDesktopAccessNotice } from './desktop-access-notice.js';
@@ -27,7 +29,8 @@ import { initPlugins, applyPluginsState } from './plugins.js';
 import { initBrowserPreferences } from './browser-preferences.js';
 import { initSetupGuide } from './setup-guide.js';
 import { initDatabaseSettings } from '../cos-erp-db/renderer/database-settings.js';
-import { initAppearance } from './appearance.js';
+import { initAppearance, onAppearanceChanged } from './appearance.js';
+import { watchSetupRailLabels } from './setup-rail-fit.js';
 import { initKeychainNotice } from './keychain-notice.js';
 import { initDesktopAskNotice } from './desktop-ask-notice.js';
 import { initPet } from './pet.js';
@@ -980,7 +983,11 @@ function save(over: { readOnly?: boolean; theme?: ThemeChoice; appearance?: Appe
     projects: { codeCheckpoints: $<HTMLInputElement>('codeCheckpoints').checked },
     ...chatPatch,
     // After the chat patch, which still carries the stored mcp settings it no longer edits.
-    mcp: { instructions: previous.mcp?.instructions ?? '', persistentUrls: $<HTMLInputElement>('mcpPersistentUrls').checked }
+    mcp: {
+      instructions: previous.mcp?.instructions ?? '',
+      persistentUrls: $<HTMLInputElement>('mcpPersistentUrls').checked,
+      suppressUnattributedNotices: $<HTMLInputElement>('mcpSuppressUnattributedNotices').checked
+    }
   };
   requestedSettings = patch;
 
@@ -1066,6 +1073,9 @@ async function saveSnapshot(patch: SettingsPatch, previous: AppState['config']):
     }
     if (state && (!requestedSettings || requestedSettings.projects?.codeCheckpoints === patch.projects?.codeCheckpoints)) {
       $<HTMLInputElement>('codeCheckpoints').checked = state.config.projects?.codeCheckpoints === true;
+    }
+    if (state && (!requestedSettings || requestedSettings.mcp?.suppressUnattributedNotices === patch.mcp?.suppressUnattributedNotices)) {
+      $<HTMLInputElement>('mcpSuppressUnattributedNotices').checked = state.config.mcp?.suppressUnattributedNotices === true;
     }
     // And the secrets shield: an unticked switch left by a refused save must not turn it off later.
     if (state && (!requestedSettings || requestedSettings.ui.secretsShield === patch.ui.secretsShield)) {
@@ -1686,6 +1696,7 @@ function presentedStatus(status: AppState['status']): AppState['status'] {
 }
 
 function apply(next: AppState): void {
+  applyAppBrand(next.displayName ?? APP_DISPLAY_NAME);
   // An older key/status response must not restore a profile retired by a newer switch.
   if ((next.config.tunnel.profileEpoch ?? 0) < (state?.config.tunnel.profileEpoch ?? 0)) return;
   applyPluginsState(next);
@@ -1995,6 +2006,12 @@ function apply(next: AppState): void {
   applyChecked($<HTMLInputElement>('controlApiEnabled'), config.controlApi?.enabled === true, previousState?.config.controlApi?.enabled);
   applyChecked($<HTMLInputElement>('codeCheckpoints'), config.projects?.codeCheckpoints === true, previousState?.config.projects?.codeCheckpoints);
   applyChecked($<HTMLInputElement>('mcpPersistentUrls'), config.mcp?.persistentUrls === true, previousState?.config.mcp?.persistentUrls);
+  // The form owns this choice while snapshots are queued, even when a second click returns it
+  // to the previous saved value. A stale acknowledgement must not repaint it in that case.
+  // saveSnapshot restores the persisted value explicitly if a save is refused.
+  if (!requestedSettings) {
+    applyChecked($<HTMLInputElement>('mcpSuppressUnattributedNotices'), config.mcp?.suppressUnattributedNotices === true, previousState?.config.mcp?.suppressUnattributedNotices);
+  }
   // Stable URLs live only in the OS-backed secret store; without it they keep rotating.
   $<HTMLInputElement>('mcpPersistentUrls').disabled = next.secureStorage?.available === false && config.mcp?.persistentUrls !== true;
   // Another program held the kept port at this start: the tunnel must follow the new one.
@@ -3131,6 +3148,7 @@ for (const id of [
   'controlApiAllowActions',
   'codeCheckpoints',
   'mcpPersistentUrls',
+  'mcpSuppressUnattributedNotices',
   'privacyScreenshots',
   'phonePushEnabled',
   'phonePushTopic',
@@ -3224,6 +3242,8 @@ const viewMenu = initViewMenu({
   zoom: { step: delta => zoom(zoomFactor + delta), reset: () => zoom(1), percent: () => zoomFactor * 100 }
 });
 initUsage();
+const refitSetupRail = watchSetupRailLabels(document.querySelector<HTMLElement>('.setup-rail'));
+if (refitSetupRail) onAppearanceChanged(refitSetupRail);
 initPlugins(apply);
 initPets(api, pet);
 openSkillsLibrary = initSkillsLibrary(api);

@@ -275,6 +275,7 @@ export interface SessionSettings {
   record: boolean;
   /** Compatibility projection. Canonical value is 0: recordings do not expire by age. */
   retainDays: number;
+  checkWebChatTitles?: boolean;
   /** Estimated tokens at which the app starts suggesting a compaction. */
   advisoryTokens: number;
   /** Estimated tokens at which that suggestion becomes urgent. */
@@ -469,6 +470,8 @@ export interface McpSettings {
    * OS-backed secret store; turning it off forgets them.
    */
   persistentUrls?: boolean;
+  /** Omit informational identity notices when unattributed calls are allowed. Off by default. */
+  suppressUnattributedNotices?: boolean;
 }
 
 /** The opt-in local control API for an agent watching this app (`src/main/control-api.ts`). */
@@ -896,6 +899,8 @@ export function browserExtensionRequired(_config: Pick<Config, 'sessions' | 'mul
 }
 
 export interface AppState {
+  /** Main-owned display key. Optional for older state snapshots; never a profile identity. */
+  displayName?: 'COS ERP DB' | 'COS ERP DB Dev';
   config: Config;
   status: ConnectionStatus;
   /**

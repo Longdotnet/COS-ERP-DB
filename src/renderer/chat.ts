@@ -120,7 +120,7 @@ import { browserExtensionRequired, type AppState, type Config } from '../shared/
 import { $, ago, clockTime, compactAgeText, compactNumber, disclosureChevron, el, elapsedDurationText, icon, rowTime, run, setIcon, toast } from './dom.js';
 import { APPROVAL_ANSWERED_TEXT, APPROVAL_PROGRESS_PREFIX, APPROVAL_REPAIR_DEFERRED_TEXT, APPROVAL_WAITING_TEXT, type ApprovalCardView } from '../shared/approval-wait.js';
 import { STRICT_REFUSAL_PROGRESS_PREFIX, UNPROVEN_WORKER_NOTICE, UNTRUSTED_NOTICE, UNTRUSTED_WORKER_NOTICE } from '../shared/trust-notices.js';
-import { closeRowMenu, onRowMenuChange, openRowMenu, rowMenuOpenFor, toggleRowMenu, type RowMenuItem, type RowMenuOptions } from './row-menu.js';
+import { closeRowMenu, onRowMenuChange, openRowMenu, rowMenuOpenFor, refreshRowMenu, toggleRowMenu, type RowMenuItem, type RowMenuOptions } from './row-menu.js';
 import { createSearchPopup } from './search-popup.js';
 import { holdToTalkShortcut, holdToTalkSupported, primaryShortcut } from './shortcuts.js';
 import { initSshProjectDialog } from './ssh-project-dialog.js';
@@ -178,6 +178,7 @@ let deps: Deps;
 let visible = false;
 
 let sessions: SessionSummary[] = [];
+let webTitleSettingsRevision = 0;
 let pressure = new Map<string, TokenPressure>();
 let sessionTotal = 0;
 let sessionPageCursor: { updatedAt: number; id: string } | null = null;
@@ -280,6 +281,8 @@ async function moveChatToProject(sessionId: string, projectId: string | null, gr
   // Rows the sidebar already shows take the moved chats' new summaries, also from older history.
   const shown = (moved.summaries ?? []).filter(summary => sessions.some(row => row.id === summary.id));
   if (shown.length) { mergeSessionRows(shown); paintSessions(); }
+  if (selectedId !== null && (selectedId === sessionId || shown.some(summary => summary.id === selectedId) ||
+      sessions.find(row => row.id === selectedId)?.origin?.fromSessionId === sessionId)) paintDetail(false);
   if (undo) { toast(t('Move undone')); return; }
   const project = projectId ? projects.find(row => row.id === projectId) : undefined;
   const linked = [moved.from, projectId].some(id => id && projects.find(row => row.id === id)?.chatgpt?.state === 'linked');
@@ -1450,7 +1453,30 @@ function sessionRow(summary: SessionSummary): HTMLElement {
   ui(more, 'title', () => t('More options'));
   ui(more, 'aria-label', () => t('More options'));
   const menu = (at?: { x: number; y: number }) => ({
-    owner, at, label: () => shownSessionTitle(summary), anchor: () => rowMenuButton(owner), items: () => items
+    owner, at, label: () => shownSessionTitle(summary), anchor: () => rowMenuButton(owner),
+    items: () => {
+      const config = deps.state()?.config;
+      if (summary.titleSource !== 'manual' || !summary.conversationId || !config?.sessions.checkWebChatTitles) return items;
+      const browser = config.ui.chatBrowser;
+      const revision = webTitleSettingsRevision;
+      let differs = false;
+      const matchesMenu = () => {
+        const settings = deps.state()?.config;
+        const current = sessions.find(chat => chat.id === summary.id);
+        return revision === webTitleSettingsRevision && settings?.sessions.checkWebChatTitles === true &&
+          settings.ui.chatBrowser === browser && current?.titleSource === 'manual' &&
+          current.title === summary.title && current.conversationId === summary.conversationId;
+      };
+      void api.checkWebChatTitle(summary.id).then(reply => {
+        if (reply?.ok && reply.data === 'different' && rowMenuOpenFor(owner) && matchesMenu()) {
+          differs = true;
+          refreshRowMenu();
+        }
+      }).catch(() => undefined);
+      return items.map(item => item.action === 'rename'
+        ? { ...item, description: () => differs && matchesMenu() ? t('ChatGPT title differs') : '' }
+        : item);
+    }
   });
   more.addEventListener('click', (event) => { event.stopPropagation(); removeSessionTooltip(); toggleRowMenu(menu()); });
   row.addEventListener('contextmenu', (event) => { event.preventDefault(); removeSessionTooltip(); openRowMenu(menu({ x: event.clientX, y: event.clientY })); });
@@ -4854,6 +4880,99 @@ function safeRecordedImage(url: string): string | null {
   } catch { return null; }
 }
 
+const DIL_GRID = '[data-d-component="grid"]';
+const DIL_GRID_ITEM = '[data-d-component="grid-item"]';
+const DIL_BORDERED_BOX = '[data-d-component="box"][data-d-has-border]';
+const DIL_TITLE = '[data-d-component="title"]';
+const DIL_GRID_HEADING = 'h1, h2, h3, h4, h5, h6';
+const DIL_GRID_TEXT_BLOCK = `p, ${DIL_GRID_HEADING}`;
+const DIL_GRID_FIELD = `${DIL_GRID_TEXT_BLOCK}, div, .markdown-dil-title, .markdown-dil-text`;
+const DIL_INLINE_MARKUP = new Set(['BR', 'DEL', 'S', 'EM', 'STRONG', 'MARK', 'KBD', 'SUB', 'SUP']);
+const DIL_METRIC_ICON = '[data-d-component="row"] > :is(svg, span[data-cos-icon]:empty)';
+
+/** A complete row of typed, bordered metric cards with a recorded equal-width layout. */
+function recordedMetricGridColumns(node: Element): number | null {
+  const cells = [...node.children];
+  if (cells.length < 2 || cells.length > 4) return null;
+  const hasLooseText = (element: Element): boolean =>
+    [...element.childNodes].some(child => child.nodeType === 3 && child.textContent?.trim());
+  if (hasLooseText(node)) return null;
+  if (node.querySelector(`${DIL_GRID}, table, pre, code, [data-d-component="image"]`)) return null;
+  for (const cell of cells) {
+    const panel = cell.firstElementChild;
+    if (!cell.matches(DIL_GRID_ITEM) || cell.childElementCount !== 1 || !panel?.matches(DIL_BORDERED_BOX) ||
+        hasLooseText(cell) || panel.querySelector(DIL_BORDERED_BOX) || panel.querySelectorAll(DIL_TITLE).length !== 1 ||
+        !panel.querySelector('[data-d-component="text"]')) return null;
+  }
+  // Compact recordings store the same declaration as data. Only its equal-track count is used.
+  const style = node.getAttribute('style') ?? node.getAttribute('data-cos-style') ?? '';
+  const columns = [...style.matchAll(/(?:^|;)\s*grid-template-columns\s*:\s*([^;]*)/gi)];
+  if (columns.length !== 1) return null;
+  const match = /^repeat\(\s*([2-4])\s*,\s*(?:minmax\(\s*0(?:px)?\s*,\s*1fr\s*\)|1fr)\s*\)$/i.exec(columns[0]![1]!.trim());
+  return Number(match?.[1]) === cells.length ? cells.length : null;
+}
+
+/** Keep case, punctuation and field boundaries when comparing sanitized grid and Markdown. */
+function metricGridText(nodes: Element[]): string {
+  const parts: string[] = [];
+  const walk = (node: Node): void => {
+    if (node.nodeType === 3) { parts.push(node.textContent ?? ''); return; }
+    if (node.nodeType !== 1) return;
+    const element = node as Element;
+    if (element.matches('.markdown-dil-success-icon, .markdown-dil-down-icon')) return;
+    const block = element.matches(`${DIL_GRID_FIELD}, br`);
+    if (block) parts.push('\n');
+    for (const child of element.childNodes) walk(child);
+    if (block) parts.push('\n');
+  };
+  for (const node of nodes) walk(node);
+  return parts.join('').split('\n').map(line => line.replace(/[\t\f\r ]+/g, ' ').trim()).filter(Boolean).join('\n');
+}
+
+function metricInlineMarkup(node: Node): string {
+  if (node.nodeType === 3) return (node.textContent ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;');
+  if (node.nodeType !== 1) return '';
+  const element = node as Element;
+  const inner = [...element.childNodes].map(metricInlineMarkup).join('');
+  return DIL_INLINE_MARKUP.has(element.tagName) ? `<${element.localName}>${inner}</${element.localName}>` : inner;
+}
+
+/** One field's words and inline markup, without the field element itself. */
+function metricFieldMarkup(field: Element): string {
+  return [...field.childNodes].map(metricInlineMarkup).join('').replace(/\s+/g, ' ').trim();
+}
+
+function metricFieldMatches(canonical: Element, recorded: Element): boolean {
+  const heading = canonical.matches(DIL_GRID_HEADING);
+  if (canonical.tagName !== recorded.tagName && (heading || recorded.matches(DIL_GRID_HEADING))) return false;
+  const wanted = metricFieldMarkup(canonical);
+  if (wanted === metricFieldMarkup(recorded)) return true;
+  if (!heading) return false;
+  // Compact recordings can wrap the entire heading in a decorative strong element.
+  let core = recorded;
+  while (core.childElementCount === 1 && core.firstElementChild!.matches('span, strong') &&
+    ![...core.childNodes].some(child => child.nodeType === 3 && child.textContent?.trim())) {
+    core = core.firstElementChild!;
+    if (core.tagName === 'STRONG' && wanted === metricFieldMarkup(core)) return true;
+  }
+  return false;
+}
+
+/** The reply's field boundaries and its emphasis inside each field must survive the replacement. */
+function metricFieldsMatch(canonical: Element[], panel: Element): boolean {
+  const fields = canonical.filter(field => field.textContent?.trim());
+  const recorded = [...panel.querySelectorAll(DIL_GRID_FIELD)]
+    .filter(field => field.textContent?.trim() && !field.querySelector(DIL_GRID_FIELD));
+  // Markup around a whole field (a struck-through heading) is formatting the reply's field lacks.
+  const wrapped = (field: Element): boolean => {
+    for (let at = field.parentElement; at && at !== panel; at = at.parentElement)
+      if (DIL_INLINE_MARKUP.has(at.tagName)) return true;
+    return false;
+  };
+  return recorded.length === fields.length && !recorded.some(wrapped) &&
+    fields.every((field, index) => metricFieldMatches(field, recorded[index]!));
+}
+
 function restoreRecordedDilLayouts(box: HTMLElement, capture?: StoredText): void {
   if (!capture?.text || capture.truncated || capture.text.length > MAX_RENDERED_HTML_CHARS ||
       !capture.text.includes('data-d-component=')) return;
@@ -4872,12 +4991,35 @@ function restoreRecordedDilLayouts(box: HTMLElement, capture?: StoredText): void
         node.querySelector('p')) return 'photo';
     return null;
   };
-  const candidates = [...template.content.querySelectorAll('[data-d-component]')]
-    .map(node => ({ node, kind: candidate(node) })).filter((value): value is { node: Element; kind: 'card' | 'panel' | 'steps' | 'photo' } => !!value.kind)
-    .filter(value => !value.node.parentElement?.closest('[data-d-component="card"]'))
-    .slice(0, 16);
-  for (const { node, kind } of candidates) {
+  const candidates: Array<{ node: Element; kind: NonNullable<ReturnType<typeof candidate>>; columns?: never } |
+    { node: Element; kind: 'grid'; columns: number }> = [];
+  let metricGrid: Element | undefined;
+  for (const node of template.content.querySelectorAll('[data-d-component]')) {
+    if (metricGrid?.contains(node) || node.parentElement?.closest('[data-d-component="card"]')) continue;
+    if (node.matches(DIL_GRID) && !node.parentElement?.closest(`${DIL_GRID}, ${DIL_BORDERED_BOX}`) &&
+        node.querySelector(`:scope > ${DIL_GRID_ITEM} > ${DIL_BORDERED_BOX} ${DIL_TITLE}`)) {
+      // A recognizable metric grid owns its cells even if the complete layout fails validation.
+      // Unrelated DIL grids keep the existing panel, card and workflow behavior.
+      metricGrid = node;
+      const columns = recordedMetricGridColumns(node);
+      if (columns !== null) candidates.push({ node, kind: 'grid', columns });
+    } else if (node.matches(DIL_GRID) && !node.parentElement?.closest(`${DIL_GRID}, ${DIL_BORDERED_BOX}`) &&
+        node.querySelector(`${DIL_GRID} > ${DIL_GRID_ITEM} > ${DIL_BORDERED_BOX} ${DIL_TITLE}`)) {
+      // An outer grid that wraps a metric grid is a nested capture: its cards stay in Markdown
+      // instead of becoming separate panels that leave a short card bare.
+      metricGrid = node;
+    } else {
+      const kind = candidate(node);
+      if (kind) candidates.push({ node, kind });
+    }
+    if (candidates.length === 16) break;
+  }
+  for (const { node, kind, columns } of candidates) {
     const copy = node.cloneNode(true) as Element;
+    if (kind === 'grid') {
+      // A decorative recorded drawing can carry aria-hidden; the typed layout keeps no glyph.
+      for (const symbol of copy.querySelectorAll(`:scope > ${DIL_GRID_ITEM} > ${DIL_BORDERED_BOX} > ${DIL_METRIC_ICON}`)) symbol.remove();
+    }
     if (kind === 'photo') {
       // Search-image overlays include functional controls; inline entity "pressables"
       // also wrap visible words. Keep their inert text, but never their behavior.
@@ -4888,6 +5030,8 @@ function restoreRecordedDilLayouts(box: HTMLElement, capture?: StoredText): void
     if (copy.querySelector('a, button, input, select, textarea, form, iframe, video, canvas, [contenteditable]') ||
         copy.querySelector('[hidden], [aria-hidden="true"]')) continue;
     const images = [...copy.querySelectorAll('img')];
+    // A metric grid draws values as text; any recorded image is not this supported layout.
+    if (kind === 'grid' && images.length) continue;
     if (images.length > 1 || images.some(img =>
       img.getAttribute('data-d-component') !== 'svg' && !img.closest('[data-d-component="image"]'))) continue;
     if (images.some(img => !(img.getAttribute('data-d-component') === 'svg'
@@ -4912,15 +5056,31 @@ function restoreRecordedDilLayouts(box: HTMLElement, capture?: StoredText): void
       }
     }
     if (matches.length !== 1) continue;
+    const { start, end } = matches[0]!;
+    // Matching words alone cannot authorize replacing canonical links, code, tables, or math.
+    const span = kind === 'grid' ? nodes.slice(start, end + 1) : [];
+    if (kind === 'grid' && span.some(node => !node.matches(DIL_GRID_TEXT_BLOCK) ||
+        node.querySelector('a, button, code, img, math, svg'))) continue;
     // The same sanitizer removes every untrusted style, class and event attribute.
     // Only an exact, unique canonical text span authorizes reconstructing a static layout.
     const markup = copy.outerHTML;
     const safe = renderedMessage({ text: markup, chars: markup.length, truncated: false }, '', true);
     const panel = safe.firstElementChild;
     if (!panel || visibleWords(panel).join('\u0000') !== expected.join('\u0000')) continue;
-    panel.classList.add(kind === 'panel' ? 'markdown-dil-panel' : kind === 'steps' ? 'markdown-dil-steps' :
-      kind === 'photo' ? 'markdown-dil-photo-row' : 'markdown-dil-card');
-    const { start, end } = matches[0]!;
+    if (kind === 'grid') {
+      // Every recorded cell, title and bordered box must survive sanitization before one shared
+      // grid may stand in for the canonical span.
+      const cards = [...panel.querySelectorAll(':scope > .markdown-dil-grid-item > .markdown-dil-bordered')];
+      if (!panel.classList.contains('markdown-dil-grid') ||
+          cards.length !== columns ||
+          panel.querySelectorAll('.markdown-dil-title').length !== columns ||
+          metricGridText([panel]) !== metricGridText(span) ||
+          !metricFieldsMatch(span, panel)) continue;
+      panel.classList.add('markdown-dil-grid-standalone', `markdown-dil-grid-columns-${columns}`);
+    } else {
+      panel.classList.add(kind === 'panel' ? 'markdown-dil-panel' : kind === 'steps' ? 'markdown-dil-steps' :
+        kind === 'photo' ? 'markdown-dil-photo-row' : 'markdown-dil-card');
+    }
     nodes[start]!.replaceWith(panel);
     for (let at = start + 1; at <= end; at++) nodes[at]!.remove();
   }
@@ -5905,6 +6065,7 @@ function eventBody(event: SessionEvent, context?: { id: string; current: () => b
       const width = event.width ?? event.previewWidth ?? 1;
       const height = event.height ?? event.previewHeight ?? 1;
       frame.style.aspectRatio = `${Math.max(1, width)} / ${Math.max(1, height)}`;
+      const id = context?.id ?? selectedId;
       const unavailable = () => {
         frame.classList.toggle('is-unavailable', event.previewStatus !== 'pending');
         frame.replaceChildren(el('p', 'meta', () => {
@@ -5916,12 +6077,11 @@ function eventBody(event: SessionEvent, context?: { id: string; current: () => b
         return t("Image preview unavailable");
         }));
         // Freeing storage helps when global storage is full, a session hit its 192 MB cap, or an image was removed.
-        if (event.previewStatus !== 'pending' && (event.previewError === 'quota' || event.previewError === 'session_quota' || event.previewError === 'removed')) frame.append(imageStorageButton());
+        if (event.previewStatus !== 'pending' && (event.previewError === 'quota' || event.previewError === 'session_quota' || event.previewError === 'removed')) frame.append(imageStorageButton(id ?? undefined));
       };
       if (event.asset) frame.append(el('p', 'meta', () => t("Image preview is loading")));
       else unavailable();
       box.append(frame);
-      const id = context?.id ?? selectedId;
       if (event.asset && id) {
         const generation = selectionGeneration;
         void (async () => {
@@ -7124,7 +7284,7 @@ function paintDetail(followBottom = historyBefore === null): void {
     // Its final text is not held. The shown text itself is compared: a revision can rewrite it to the same length.
     const sig = (held ? `${itemSignature({ kind: 'event', event: { ...held, seq: 0, time: 0, renderedHtml: undefined } })}\u0000held${JSON.stringify(held.references ?? [])}\u0000${held.message.text}`
       : itemSignature(item)) + (item.kind === 'event' && item.event.kind === 'chat_error'
-      ? JSON.stringify(chatErrorPresentation(item.event, events)) : '') + (answerTurn || looseAnswer ? '\u0000answer' : '') + (changedFiles ? `\u0000changes:${loadedEdits}` : '') +
+      ? JSON.stringify(chatErrorPresentation(item.event, events)) : '') + (answerTurn || looseAnswer ? '\u0000answer' : '') + (changedFiles ? `\u0000changes:${loadedEdits}:${project?.id ?? ''}` : '') +
       (item.kind === 'event' && stoppedTurnEnd(item.event, events) ? '\u0000stopped' : '') +
       (item.kind === 'compaction' && item !== latestCompaction ? '\u0000superseded' : '') +
       (item.kind === 'event' && editableQuestion(item.event, events) ? `\u0000edit:${laterMessages.get(item.event.seq) ?? 0}` : '');
@@ -7150,8 +7310,18 @@ function paintDetail(followBottom = historyBefore === null): void {
       item.kind === 'event' && item.event.kind === 'assistant_message' ? { text: item.event.message.text, time: item.event.time } : undefined));
     if (changedFiles && answerTurn && selectedId) {
       const sessionId = selectedId;
-      built.querySelector('.said')?.append(renderTurnChanges({ sessionId, turnId: answerTurn, from: turnFrom(events, answerTurn),
-        current: () => selectedId === sessionId, openReview: selectedLocalProject() ? () => void reviewPanel?.show() : null }));
+      const from = turnFrom(events, answerTurn);
+      built.querySelector('.said')?.append(renderTurnChanges({ sessionId, turnId: answerTurn, from,
+        current: () => selectedId === sessionId,
+        openReview: project ? () => void reviewPanel?.show() : null,
+        openCheckpoint: project ? (ownerId, ref) => {
+          if (selectedLocalProject()?.id !== ownerId) {
+            toast(t('This checkpoint is no longer available'));
+            return;
+          }
+          void reviewPanel?.openCheckpoint(ownerId, ref);
+        } : null,
+        restoreTurn: project ? () => run(api.restoreTurnCheckpoint(sessionId, answerTurn, from)) : null }));
     }
     if (item.kind === 'event' && editableQuestion(item.event, events)) {
       built.querySelector('.ev-body')?.append(questionActions(item.event, laterMessages.get(item.event.seq) ?? 0));
@@ -8536,6 +8706,7 @@ export function chatSettingsPatch(current: Config): {
       // Both follow the single threshold above rather than being typed separately.
       advisoryTokens: threshold,
       limitTokens: urgentFrom(threshold),
+      checkWebChatTitles: $<HTMLInputElement>('checkWebChatTitles').checked,
       storageLimitGiB: (RECORDING_STORAGE_LIMITS_GIB as readonly number[]).includes(Number($<HTMLSelectElement>('recordingStorageLimit').value))
         ? Number($<HTMLSelectElement>('recordingStorageLimit').value) as RecordingStorageLimitGiB
         : current.sessions.storageLimitGiB ?? DEFAULT_RECORDING_STORAGE_GIB
@@ -9024,6 +9195,7 @@ const CHAT_INPUTS = [
   'handoffPrompt',
   'handoffLength',
   'recordingStorageLimit',
+  'checkWebChatTitles',
   'goalPrompt',
   'goalObjectivePrompt',
   'goalLoopPrompt',
@@ -9119,6 +9291,12 @@ export function chatApply(state: AppState, previous?: Config): void {
     String(config.sessions.storageLimitGiB ?? DEFAULT_RECORDING_STORAGE_GIB),
     previous === undefined ? undefined : String(previous.sessions.storageLimitGiB ?? DEFAULT_RECORDING_STORAGE_GIB)
   );
+  applyChatChecked($<HTMLInputElement>('checkWebChatTitles'), config.sessions.checkWebChatTitles === true, previous?.sessions.checkWebChatTitles);
+  if (previous && (previous.ui.chatBrowser !== config.ui.chatBrowser ||
+      previous.sessions.checkWebChatTitles !== config.sessions.checkWebChatTitles)) {
+    webTitleSettingsRevision++;
+    refreshRowMenu();
+  }
   applyAutoCompactHint(config);
   $<HTMLInputElement>('autoCompactTokens').disabled = !config.compaction.auto;
 

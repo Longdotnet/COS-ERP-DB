@@ -579,6 +579,33 @@ describe('one synchronous page snapshot per observer turn', () => {
     readable.mockResolvedValue(true);
     expect(await live.runtimeMessage({ type: 'clf-model-catalog-state' })).toEqual({ ready: true, reason: null });
   });
+  it.each(['tools', 'expiry', 'draft', 'composer replaced', 'navigation'])('separates catalog inspection from cleanup ownership (%s)', async kind => {
+    live = await harness(undefined, { model_catalog: () => ({ ok: true }) });
+    await settle();
+    const expiresAt = live.window.Date.now() + 60_000;
+    const observations: boolean[][] = [];
+    const inspect = vi.spyOn(live.window.CLF_DOM, 'inspectModelSettings').mockImplementation(async (...args: unknown[]) => {
+      const [current, , cleanup] = args as [() => boolean, unknown, () => boolean];
+      observations.push([current(), cleanup()]);
+      if (kind === 'tools') {
+        live!.reply.set('activity', () => ({ ok: true, data: { entries: [], stream: [], pendingTools: 1 } }));
+        await live!.hook.pullActivity();
+      } else if (kind === 'expiry') live!.advance(60_001);
+      else if (kind === 'draft') live!.document.querySelector('#prompt-textarea')!.textContent = 'Unsent draft';
+      else if (kind === 'composer replaced') {
+        const composer = live!.document.querySelector('#prompt-textarea')!;
+        composer.replaceWith(composer.cloneNode(true));
+      } else live!.window.history.pushState(null, '', '/c/11111111-2222-3333-4444-555555555555');
+      observations.push([current(), cleanup()]);
+      // Even if a misbehaving adapter returns data, the interrupted page cannot publish it.
+      return [{ id: 'example', label: 'Example', efforts: ['high'] }];
+    });
+    expect(await live.runtimeMessage({ type: 'clf-model-catalog', nonce: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee', expiresAt })).toMatchObject({ ok: false });
+    expect(inspect).toHaveBeenCalledTimes(1);
+    expect(observations).toEqual([[true, true], [false, kind !== 'composer replaced' && kind !== 'navigation']]);
+    expect(live.sent.filter(message => message.type === 'model_catalog')).toEqual([]);
+    if (kind === 'tools') expect(await live.runtimeMessage({ type: 'clf-model-catalog-state' })).toMatchObject({ ready: false, reason: 'input_busy' });
+  });
   it('permits closing only an exact idle document with no text or attachment draft', async () => {
     live = await harness();
     await settle();
@@ -3416,6 +3443,34 @@ describe('desktop input delivery and helper ownership', () => {
     // A rejected choice carries a code the app reads in any page language (2.1.47 round).
     if (!confirmed) expect(live.sent.find(message => message.type === 'desktop_input' && message.fail)?.detail).toBe('model-unconfirmed');
     expect(live.sent.filter(message => message.type === 'desktop_input' && message.ack)).toHaveLength(confirmed ? 1 : 0);
+  });
+
+  it.each(['fresh', 'existing', 'unrequested', 'failed', 'skipped'])('forwards catalog evidence only with its owned fresh Send (%s)', async kind => {
+    const fresh = kind !== 'existing';
+    const models = [{ id: 'gpt-example', label: 'GPT Example', efforts: ['high'] }];
+    live = await harness(fresh ? `https://chatgpt.com/?cos-input=${inputId}` : `https://chatgpt.com/c/${chatA}`, {
+      desktop_input: message => ({ ok: true, data: message.authorize || message.ack || message.fail ? { ok: true }
+        : { input: claimed({ model: 'gpt-example', reasoningEffort: 'high' }), collectSelectionCatalog: kind !== 'unrequested' } })
+    });
+    const selection = vi.fn(async (_model: string, _effort: string, _current: unknown, diagnostic?: (trace: unknown) => void, collect?: (models: unknown) => void) => {
+      if (kind === 'skipped') {
+        diagnostic?.({ phase: 'enumerate-version', outcome: 'pending' });
+        diagnostic?.({ phase: 'close', outcome: 'confirmed', skippedVersions: ['older'] });
+      } else collect?.(models);
+      return kind !== 'failed';
+    });
+    (live.window as any).CLF_DOM.selectModelSettings = selection;
+    live.document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
+      if (fresh) live!.dom.reconfigure({ url: `https://chatgpt.com/c/${chatA}` });
+      userTurn(live!.document, 'catalog-selection-user', text);
+      live!.document.querySelector('#prompt-textarea')!.textContent = '';
+      live!.hook.observe();
+    });
+    expect(await live.runtimeMessage({ type: 'clf-desktop-input', id: inputId, conversationId: fresh ? null : chatA })).toEqual({ ok: kind !== 'failed' });
+    const authorization = live.sent.find(message => message.type === 'desktop_input' && message.authorize);
+    expect(authorization?.selectionCatalog).toEqual(kind === 'fresh' ? models : undefined);
+    if (kind === 'skipped') expect(authorization?.selectionCatalogStatus).toBe('incomplete');
+    expect(selection.mock.calls[0]?.[4] !== undefined).toBe(fresh && kind !== 'unrequested');
   });
 
   it('preserves an attachment-only user draft and fails its owned input promptly without sending', async () => {
@@ -8280,6 +8335,37 @@ describe('the app-owned chronological stream', () => {
     expect(overwriteText(section)).toContain('✕ exit 1');
   });
 
+  it('shows the duration of a command whose recorded summary says it ended, and still hides an unmarked one (#2239)', async () => {
+    const endedActivity = () => ({
+      ok: true,
+      data: {
+        entries: [],
+        userAnchors: [{ seq: 0, time: 50, messageId: ownerMessageId }],
+        stream: [
+          { seq: 1, time: 100, kind: 'turn_start', turnId, agent: null },
+          { seq: 2, time: 110, kind: 'tool_call', turnId, agent: null, tool: 'exec_command', callId: 'ended-call',
+            requestId: 'wfr-ended-stream', outcome: 'ok', durationMs: 1200,
+            summary: { kind: 'run', tone: 'good', title: 'Ran quick check', metric: '✓ 1.2s', ended: true } },
+          { seq: 3, time: 120, kind: 'tool_call', turnId, agent: null, tool: 'exec_command', callId: 'old-call',
+            requestId: 'wfr-ended-stream', outcome: 'ok', durationMs: 10_000,
+            summary: { kind: 'run', tone: 'good', title: 'Ran older check', metric: '✓ 10.0s' } },
+          { seq: 4, time: 130, kind: 'tool_call', turnId, agent: null, tool: 'exec_command', callId: 'old-long-call',
+            requestId: 'wfr-ended-stream', outcome: 'ok', durationMs: 245_000,
+            summary: { kind: 'run', tone: 'good', title: 'Ran older long check', metric: '✓ 4m 5s' } }
+        ],
+        job: null
+      }
+    });
+    live = await harness(undefined, { activity: endedActivity });
+    renderingOn();
+    const section = ownedStreamTurn();
+    await bindFiberRequest(section, 'wfr-ended-stream', 'exec_command');
+    live.hook.renderStreams();
+    expect(overwriteText(section)).toContain('✓ 1.2s');
+    expect(overwriteText(section)).not.toContain('✓ 10.0s');
+    // The producer writes two units from one minute on; an unmarked one is just as ambiguous.
+    expect(overwriteText(section)).not.toContain('✓ 4m 5s');
+  });
   it('updates a background process in its existing stream row when its exit arrives', async () => {
     let completed = false;
     const processActivity = () => ({ ok: true, data: { entries: [], nextSince: completed ? 10 : 3,
@@ -18159,6 +18245,71 @@ describe('the fresh chat the app opened', () => {
     expect(picks).toBe(when === 'over the model picker' ? 2 : 1);
   });
 
+  /**
+   * #2085: ChatGPT can take the choice back as the picker closes (two Windows receipts and one Mac run
+   * read `failure=changed`, `failedPhase=close`, `closed=true`). One further attempt is made for that
+   * outcome alone, never more, and nothing is claimed unless the second picker read confirms it.
+   */
+  describe('a choice ChatGPT takes back when the picker closes (#2085)', () => {
+    const gone = { model: 'gpt-6-thinking', effort: 'medium' }, chosen = { model: 'gpt-6-thinking', effort: 'high' };
+    const run = async (outcomes: Array<{ confirmed: boolean; failure?: string; failedPhase?: string; after?: typeof gone }>) => {
+      let release!: (value: unknown) => void;
+      const redeemed = new Promise(resolve => { release = resolve; });
+      const workerChat = '27272727-3838-4949-8a8a-909090909090';
+      live = await harness('https://chatgpt.com/?clf=cmd-takeback', {
+        redeem: () => redeemed,
+        command_step: () => ({ ok: true }),
+        page_note: () => ({ ok: true }),
+        fail: () => ({ ok: true }),
+        ack: () => ({ ok: true })
+      }, (document, dom) => {
+        document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
+          dom.reconfigure({ url: `https://chatgpt.com/c/${workerChat}` });
+          userTurn(document, 'takeback-worker-user', 'Worker task', { sent: false });
+        });
+      });
+      let picks = 0;
+      (live.window as any).CLF_DOM.selectModelSettings = vi.fn(async (_model: string, _effort: string, _current: unknown, diagnostic: (trace: unknown) => void) => {
+        const outcome = outcomes[Math.min(picks, outcomes.length - 1)]!;
+        picks++;
+        diagnostic({ outcome: outcome.confirmed ? 'confirmed' : 'failed', failure: outcome.failure ?? null, failedPhase: outcome.failedPhase ?? null,
+          selected: chosen, after: outcome.after ?? chosen });
+        return outcome.confirmed;
+      });
+      release({ ok: true, command: { id: 'cmd-takeback', type: 'worker', text: 'Worker task', agent: 'worker-1', model: 'gpt-6-thinking', reasoningEffort: 'high' } });
+      await settle(600);
+      const steps = live.sent.filter(message => message.type === 'command_step').map(message => message.step);
+      return { picks, steps, attempts: live.sent.filter(message => message.step === 'model-diagnostic').map(message => message.modelSelection?.attempt) };
+    };
+
+    it('selects again once and goes on when the second pick holds', async () => {
+      const seen = await run([{ confirmed: false, failure: 'changed', failedPhase: 'close', after: gone }, { confirmed: true }]);
+      expect(seen.picks).toBe(2);
+      expect(seen.attempts).toEqual([1, 2]);
+      expect(seen.steps).toContain('sending');
+    });
+
+    it('stops after the second attempt when ChatGPT takes the choice back again', async () => {
+      const seen = await run([{ confirmed: false, failure: 'changed', failedPhase: 'close', after: gone }]);
+      expect(seen.picks).toBe(2);
+      expect(seen.attempts).toEqual([1, 2]);
+      expect(seen.steps).not.toContain('sending');
+    });
+
+    it.each([
+      ['an unreadable picker', 'unreadable', 'open'],
+      ['a choice that is not offered', 'unavailable', 'enumerate-version'],
+      ['a change before the close', 'changed', 'select-effort'],
+      ['a picker that did not close', 'close-failed', 'close'],
+      // `after` still equals `selected`: the picker held, or could not be read after the close (CodeRabbit on #2235)
+      ['an unreadable picker after the close, or a native control that disagrees with a picker that held', 'changed', 'close']
+    ])('does not select again after %s', async (_name, failure, failedPhase) => {
+      const seen = await run([{ confirmed: false, failure, failedPhase }]);
+      expect(seen.picks).toBe(1);
+      expect(seen.steps).not.toContain('sending');
+    });
+  });
+
   // #1086 (2.1.41, VM at 255 MB free): three worker pages pressed Send 38–48 s into their 90 s, saw
   // their new chat only after their copy of the deadline, and returned without a word. The task was in
   // ChatGPT either way; the app takes a late receipt back (adoptLateWorker) and has to get one.
@@ -18372,6 +18523,84 @@ describe('the fresh chat the app opened', () => {
     } finally {
       live.window.setTimeout = instantTimer;
     }
+  });
+
+  // #2270: the app moves a worker's deadline when its page reports a later stage, and says so in the reply. A
+  // page that kept the deadline it redeemed under gave up while the app still allowed it to run.
+  it.each([true, false])('takes the deadline the app grants for a later stage (granted=%s)', async granted => {
+    let release!: (value: unknown) => void;
+    const redeemed = new Promise(resolve => { release = resolve; });
+    const workerChat = '34343434-4545-4656-8787-909090909091';
+    let submitted = '';
+    live = await harness('https://chatgpt.com/?clf=cmd-stage-deadline', {
+      redeem: () => redeemed,
+      command_step: () => ({ ok: true, ...(granted ? { expiresAt: live!.window.Date.now() + 60_000 } : {}) }),
+      ack: () => ({ ok: true })
+    }, (document, dom) => {
+      document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
+        submitted = composerText(document);
+        dom.reconfigure({ url: `https://chatgpt.com/c/${workerChat}` });
+        userTurn(document, 'stage-deadline-user', 'Worker task after a slow model step', { sent: false });
+      });
+    });
+    // The page's waits run a hundred times faster than the clock, so a slow page fits in a test.
+    const instantTimer = live.window.setTimeout;
+    live.window.setTimeout = ((fn: () => void, ms?: number) => globalThis.setTimeout(fn, Math.max(1, Number(ms ?? 0) / 100))) as unknown as typeof live.window.setTimeout;
+    (live.window as any).CLF_DOM.selectModelSettings = vi.fn(async () => {
+      // The composer remounts after the model step, as it does on a slow page; the page waits for it
+      // for as long as its deadline allows. The picker takes a moment, so the app's reply to the model
+      // step has reached the page by the time it is done.
+      await new Promise(resolve => globalThis.setTimeout(resolve, 50));
+      const old = live!.document.querySelector('#prompt-textarea')!;
+      const parent = old.parentElement!;
+      const replacement = old.cloneNode(true);
+      old.remove();
+      globalThis.setTimeout(() => parent.prepend(replacement), 300);
+      return true;
+    });
+    try {
+      release({ ok: true, command: { id: 'cmd-stage-deadline', type: 'worker', text: 'Worker task after a slow model step',
+        agent: 'worker-1', model: 'gpt-5.6-sol', reasoningEffort: 'high', expiresAt: live.window.Date.now() + 1_000 } });
+      await vi.waitFor(() => expect(live!.sent.filter((message) => message.type === 'ack')).toContainEqual(expect.objectContaining({
+        id: 'cmd-stage-deadline', status: granted ? 'sent' : 'failed' })), { timeout: 10_000, interval: 20 });
+      expect(submitted === 'Worker task after a slow model step').toBe(granted);
+    } finally { live.window.setTimeout = instantTimer; }
+  });
+
+  // CodeRabbit on #2300: the first composer wait fixed its bound when it began, so a composer that showed up after
+  // that bound failed the bootstrap although the app had just granted more time with the `composer` stage report.
+  it.each([true, false])('waits for a late composer up to the deadline the composer stage was granted (granted=%s)', async granted => {
+    let release!: (value: unknown) => void;
+    const redeemed = new Promise(resolve => { release = resolve; });
+    const workerChat = '35353535-4545-4656-8787-909090909092';
+    let submitted = '';
+    live = await harness('https://chatgpt.com/?clf=cmd-late-composer', {
+      redeem: () => redeemed,
+      command_step: () => ({ ok: true, ...(granted ? { expiresAt: live!.window.Date.now() + 60_000 } : {}) }),
+      ack: () => ({ ok: true })
+    }, (document, dom) => {
+      document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
+        submitted = composerText(document);
+        dom.reconfigure({ url: `https://chatgpt.com/c/${workerChat}` });
+        userTurn(document, 'late-composer-user', 'Worker task for a late composer', { sent: false });
+      });
+    });
+    // The page's waits run a hundred times faster than the clock, so a slow page fits in a test.
+    const instantTimer = live.window.setTimeout;
+    live.window.setTimeout = ((fn: () => void, ms?: number) => globalThis.setTimeout(fn, Math.max(1, Number(ms ?? 0) / 100))) as unknown as typeof live.window.setTimeout;
+    const editor = live.document.querySelector('#prompt-textarea')!;
+    const parent = editor.parentElement!;
+    editor.remove();
+    try {
+      // The first bound is about 10 s of page time (100 ms here); the composer comes at 150 ms, inside what the
+      // `composer` report grants (about 40 s) and past what the page redeemed with.
+      release({ ok: true, command: { id: 'cmd-late-composer', type: 'worker', text: 'Worker task for a late composer',
+        agent: 'worker-1', expiresAt: live.window.Date.now() + 30_000 } });
+      globalThis.setTimeout(() => parent.prepend(editor), 150);
+      await vi.waitFor(() => expect(live!.sent.filter((message) => message.type === 'ack')).toContainEqual(expect.objectContaining({
+        id: 'cmd-late-composer', status: granted ? 'sent' : 'failed' })), { timeout: 10_000, interval: 20 });
+      expect(submitted === 'Worker task for a late composer').toBe(granted);
+    } finally { live.window.setTimeout = instantTimer; }
   });
 
   it('keeps waiting past the old 12s post-picker cutoff while the redeemed worker lease is live', async () => {
@@ -20249,6 +20478,41 @@ describe('the context meter and automatic compaction', () => {
     })).toEqual({ accepted: true });
   });
 
+  it('waits for the activity request that is still in flight before it declines a compaction pickup (#2245)', async () => {
+    // The pickup waited 1.5 s for the feed's request, then asked again; the second ask returns at once
+    // while the first is open, so the page read the old state, declined, and the worker reloaded a
+    // healthy chat whose ticket was already on its way in that very response.
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let held = false, opened = false;
+    const reply = () => withContext(50_000, settings({ auto: false, threshold: 200_000 }),
+      opened ? { job: { ...automaticTicket('not-attempted').job, automatic: false } } : {});
+    live = await harness(undefined, { activity: () => held ? gate.then(reply) : reply() });
+    live.hook.injectControl();
+    await live.hook.pullActivity();
+    await settle();
+    held = true;
+    const inFlight = live.hook.pullActivity();
+    const pickup = live.runtimeMessage({ type: 'clf-resume-compaction', conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' });
+    // Long enough for the old fifteen 100 ms waits to be over, far inside the new bound.
+    await settle(70);
+    opened = true; held = false;
+    release();
+    expect(await pickup).toEqual({ accepted: true });
+    await inFlight;
+  });
+  it('still declines a compaction pickup whose in-flight activity request never answers (#2245)', async () => {
+    let held = false;
+    live = await harness(undefined, { activity: () => held ? new Promise(() => {}) : withContext(50_000, settings({ auto: false, threshold: 200_000 }), {}) });
+    live.hook.injectControl();
+    await live.hook.pullActivity();
+    await settle();
+    held = true;
+    void live.hook.pullActivity();
+    const pickup = live.runtimeMessage({ type: 'clf-resume-compaction', conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' });
+    await settle(400);
+    expect(await pickup).toEqual({ accepted: false });
+  });
   it.each(['broken', 'streaming'] as const)('leaves a compaction pickup to the reload while the source answer is broken (%s)', async state => {
     // 2026-10-02, live: an automatic ticket waited behind "Connection interrupted. Waiting for the
     // complete answer". Every pickup asked the page first, the page said it would retry its own
@@ -23063,6 +23327,98 @@ describe('the goal loop', () => {
     await settle();
     expect(sendsAfterReload()).toBe(0);
     expect(ackAttempts).toBeGreaterThanOrEqual(2);
+  });
+
+  it('still drafts for a short answer that ends while the message it answers is being acknowledged (#2283)', async () => {
+    // 2026-11-25: the Continue was delivered and the answer, six seconds long and without a tool call,
+    // ended before the page had finished telling the app. The end was refused because the page was
+    // still busy with the previous draft, nothing looked at that answer again, and the chat stayed on
+    // "Answer settling" for eight hours.
+    let draft: unknown = null, release!: () => void, ackCalls = 0;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    live = await harness(`https://chatgpt.com/c/${CHAT}`, {
+      ...goalReplies(),
+      activity: () => feed(draft)(),
+      goal_ack: () => {
+        ackCalls += 1;
+        if (ackCalls > 1) { draft = null; return { ok: true, data: { acknowledged: true } }; }
+        return held.then(() => { draft = null; return { ok: true, data: { acknowledged: true } }; });
+      }
+    }, document => {
+      document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
+        document.querySelector('#prompt-textarea')!.replaceChildren();
+      });
+    });
+    draft = readyDraft('keep going');
+    const pulling = live.hook.pullActivity();
+    await settle();
+    expect(ackCalls).toBe(1);
+
+    await answerATurn(live, 'done');
+    expect(drafts(live), 'refused while the page is still acknowledging the previous draft').toHaveLength(0);
+
+    release();
+    await pulling;
+    await settle(800);
+    expect(drafts(live)).toHaveLength(1);
+  });
+
+  it.each(['a newer generation ends without an answer', 'the tab leaves the chat for a new one'])('does not replay a kept Goal turn when %s (#2283)', async change => {
+    let draft: unknown = null, release!: () => void, ackCalls = 0;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    live = await harness(`https://chatgpt.com/c/${CHAT}`, {
+      ...goalReplies(),
+      activity: () => feed(draft)(),
+      goal_ack: () => {
+        ackCalls += 1;
+        if (ackCalls > 1) { draft = null; return { ok: true, data: { acknowledged: true } }; }
+        return held.then(() => { draft = null; return { ok: true, data: { acknowledged: true } }; });
+      }
+    }, document => {
+      document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
+        document.querySelector('#prompt-textarea')!.replaceChildren();
+      });
+    });
+    draft = readyDraft('keep going');
+    const pulling = live.hook.pullActivity();
+    await settle();
+    await answerATurn(live, 'done');
+    if (change.startsWith('a newer')) await answerATurn(live, 'Something went wrong while generating the response.');
+    else live.dom.reconfigure({ url: 'https://chatgpt.com/' });
+    release();
+    await pulling;
+    await settle(800);
+    expect(drafts(live)).toHaveLength(0);
+  });
+
+  it('still drafts for an answer that ends while a continuation that work overtook is being given back (#2283)', async () => {
+    let draft: ReturnType<typeof readyDraft> | null = null, pendingTools = 0, release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    live = await harness(`https://chatgpt.com/c/${CHAT}`, {
+      ...goalReplies(),
+      activity: () => {
+        const value = feed(draft)();
+        return { ...value, data: { ...value.data, pendingTools } };
+      },
+      goal_ack: () => held.then(() => {
+        draft = null;
+        return { ok: true, data: { acknowledged: false, deferred: true, listenUntil: Date.now() + 120_000 } };
+      })
+    }, () => undefined, false, true);
+    pendingTools = 1;
+    draft = readyDraft('This stale continuation must never be sent');
+    const pulling = live.hook.pullActivity();
+    await settle();
+    expect(acks(live)).toHaveLength(1);
+
+    pendingTools = 0;
+    await answerATurn(live, 'done');
+    expect(drafts(live), 'refused while the page is still giving the continuation back').toHaveLength(0);
+
+    release();
+    await pulling;
+    await settle(800);
+    expect(drafts(live)).toHaveLength(1);
   });
 
   /**

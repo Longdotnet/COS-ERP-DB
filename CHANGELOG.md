@@ -9,6 +9,132 @@ The app and the browser extension in `extension/` are versioned together. **Relo
 extension after updating the app**. If their bridge protocols are incompatible,
 the app refuses the extension and asks you to reload the matching copy.
 
+## [2.1.57] — Linux windows that stay reachable, file names that stay whole, and uploads that no longer stick
+On Linux, closing the window on a desktop without a tray no longer hides the app out of reach; file names with a backslash or invalid text work on macOS and Linux; a message no longer sticks when ChatGPT renames an uploaded file; and a command killed by a signal says so
+### 👉 After updating
+- Nothing to do. The browser extension updates itself.
+### 💪 Better
+- **Closing the window on a Linux desktop without a tray minimizes it.** The app no longer hides the window when nothing can show it again. It looks for a tray watcher, minimizes when there is none, and says which one it did in the log.
+- **Files and Git handle backslashes in file names on macOS and Linux.** A backslash is part of the name there, not a folder separator. The Files panel, the Git panel and search hits keep the real name. Windows is unchanged.
+- **One file name that is not valid UTF-8 no longer empties the Git panel.** That file is left out, the log says how many were left out, and the panel shows a notice when more changes exist than it can show.
+- **Messages no longer stick when ChatGPT renames an uploaded file.** ChatGPT can accept a file as `Attached text(1).txt` when `Attached text.txt` is already there. The app now accepts a numeric suffix when exactly the requested files arrived, and still refuses unrelated names and extra files.
+- **A command killed by a signal reports an exit status.** A worker command ended by `kill -9`, or by the out-of-memory killer, came back as "Completed" with no status. It now reports 128 plus the signal number (137 for SIGKILL), as a shell does, so a crash no longer looks like a finished build. macOS and Linux only.
+- **The browser tool tells an outside tool which listed browser is the built-in one.** `browser_tabs` now says, for each browser, whether it is the app's own (`cos`), an outside browser (`browser`) or unknown (an older extension). It is read-only and adds no new permission.
+- **Cut labels read whole at small window sizes.** The Setup steps, the settings search box and the composer model button no longer cut a useful word in the longer languages, and a screen reader still reads each step's name.
+- **The bridge answers 400, not 500, to a body that is not JSON.** A body of `null` counts as empty.
+### 🔧 For developers
+- **Development builds show a DEV badge beside the name.** A checkout run from source now shows a small DEV badge beside the name in the sidebar and the header instead of the "(dev)" suffix added in 2.1.56. The window title, the tray tooltip and About keep the suffix. Installed and canary builds are unchanged.
+- The window checks wait until the window has its requested size, show their window on Linux, and no longer read their own script as an output folder.
+### Thank you
+- **@Haz4rdovisk** for the upload collision fix (#2317) and for reviewing the visible changes.
+- **@leeworm** for the request behind the built-in browser field (#482).
+- **@27mfp** for the reports on the UI checks (#2233, #2234) that led to the Linux and window-size fixes.
+
+## [2.1.56] — Stuck turns you can end, a steadier model choice, and a big round of fixes
+A Stop now ends a turn that no browser page holds, a requested reasoning level opens the chat without a model setting, Goal chats stop stalling on short answers, very long recordings open in a second instead of minutes, and files, Git commits and workers hold up better when something is interrupted.
+### 👉 After updating
+- Nothing to do. The browser extension updates itself.
+### ✨ New
+- **Suppress unattributed call notices.** A new switch under Settings → General → For developers leaves out the informational "Identity notice" block for an MCP client that has no ChatGPT conversation identity and can show only one text block of a tool result (a custom MCP app in another assistant, for example). It is off by default and changes nothing for ChatGPT.
+- **Development builds are labelled.** A checkout run from source now says "Chat On Steroids (dev)" in the window title, the headers, the tray and About, so it is not mistaken for the installed app. Your data folder does not change.
+### 💪 Better
+- **Stop ends a turn that no browser page holds.** After a page was lost and recovery gave up, the app could not end the open turn: queued messages waited behind it and Stop answered "not running". Stop now closes that turn in the record, and the queue goes on.
+- **Goal does not stall on a short answer.** A short answer that ended while the page was still telling the app that the previous message was sent was never replied to, and the chat sat on "Answer settling". The page now looks at that answer as soon as it is free.
+- **The model choice is steadier.** A requested reasoning level now opens the chat without a model setting in the address, which made ChatGPT take the level back when the picker closed. A native Enter that had already set the level you asked for is accepted instead of refused as unreadable.
+- **The model list and model choice work again with ChatGPT's "Older models" menu.** ChatGPT Pro moved its older models into a submenu; the app could not open them, so every send with a model failed and the model list stayed empty. A version the app cannot open is now skipped and named in the log, the models it can read work, and the picker is never left on another model than the chat had.
+- **The Goal step reviewer list tells two models with one name apart**, as the other model lists do ("GPT-6 · Pro" and "GPT-6 · gpt-6").
+- **Very long recordings open fast.** Opening an 83 MB session took 94 s of processor time; it takes about 0.3 s now, and a line that straddled a read block is no longer dropped. The repair pass no longer rereads the journal of every chat that holds an unproven call each time.
+- **Workers start more reliably.** A fresh worker's page has 120 s to pick up its task (it had 45 s), and a page that redeems late gets the normal time for each step it reports. The final recovery reload reads the tab again before it acts, and the show of a stuck chat that no browser took is tried once more.
+- **Calls are filed in the right chat.** A running request's calls go under the chat's new session after its session was deleted, a compaction pickup waits for the activity request that is still in flight, and a rotation Stop starts only after the call's answer has gone out.
+- **A finished command shows its own duration** in the browser transcript.
+- **Files, Git and workers survive interruptions.** Two Files renames can no longer overwrite each other, a failed preview after a save no longer reports a failed save and no longer narrows the file's permissions, a Git commit whose hook finishes late keeps its branch, and a worker archived late is restored correctly.
+- **Smaller fixes.** Counts, sizes and durations never round up into the next unit's number; an indented line after a heading is read as code; Windows device names such as `conin$` and `com0` are refused in a plugin bundle; a long Project-entry failure reason is kept in the log.
+- **Clearer diagnostics.** When a saved state file the app must not replace cannot be read, the log now says whether the file is damaged or the system refused the read.
+### Thank you
+This release is a big round of fixes, and most of it started with your reports. Thank you:
+- **@0xConsole** for the detailed timelines in #2284 and #2283: the turn that could not be ended, and the Goal chat that stood idle. Both are fixed here.
+- **@Cyclizer** for the diagnostic build that showed the repair pass was the cause of the high CPU load (#2288), and for the largest-journal table that made it measurable.
+- **@scuan2** for #2270 and the careful report on workers that failed before their page took the command (#2300), and **@serviceai366-beep** for #2287 and **@Kdevaulo** for the careful signed-in diagnostics on #2085, which together led to the opening address fix (#2289).
+- **@ralphchristianeclipse** for #2298 and its diagnostics, which found the Enter case (#2299) and the worker deadline.
+- **@R-jed** for three precise reports (#2238, #2239, #2245) that became the rotation Stop, the command duration and the compaction pickup fixes.
+- **@atsu6** for five fixes: the Files renames (#2258), the save outcome and permissions (#2262), the Git commit (#2259), the late worker archive (#2264) and the development build label (#2285).
+- **@Akilaydin** for the switch that leaves out the identity notice (#2293).
+- **@leojlsv** for #2305 with the screenshot of the new "Older models" menu and the log that named the version, and **@digitalscalvia** for #2241, the first report of the same family.
+- **@Nam17111998** for the diagnostics in #2308 that showed the log could not say why a state file was unreadable.
+- **@Haz4rdovisk** for reviewing the visible changes, including the model picker fix where the review found a gap in how a selection could leave the chat's own model, and everyone who tested, reviewed and filed an issue this round.
+
+## [2.1.55] — Restore a turn's files, manage Skills from their cards, and safer saves after a crash
+A turn's edited files can be put back from the Changed files card, installed Skills can be paused from their cards, storage can be freed for one chat, and chat groups, settings imports and edit checkpoints survive an interruption.
+### 👉 After updating
+- Nothing to do. The browser extension updates itself.
+### ✨ New
+- **Restore a turn's files.** When a code checkpoint exists, the Changed files card under an answer has a Restore turn button. It asks first, puts the files that turn edited back as they were, warns when a later turn also edited one of them, and Undo in Review opens the "Before restore" checkpoint.
+- **Manage installed Skills from their card.** The card menu of an installed Skill can pause it, turn it on again and show it in your file manager.
+- **Free storage for one chat.** The recording storage dialog shows what the open chat uses and frees only its images or only its long texts. The choices for all chats stay.
+- **A notice when a chat title differs from ChatGPT.** With the new "Check ChatGPT titles" setting on, the chat menu shows a quiet line under Rename when the open ChatGPT chat has another title. Both titles are kept.
+- **Linux: a finished-chat notification opens its tab.** Clicking it selects the matching ChatGPT tab in your browser.
+### 💪 Better
+- **A recorded metric grid shows every card**, including cards with short labels.
+- **The model choice is steadier.** The app tries the requested model once more when ChatGPT takes the choice back as the picker closes, and confirms the reasoning effort against the page's own control before sending when the picker is already closed.
+- **Temporary Chats stay open** while the app recovers a chat.
+- **A settings backup asks again** when a value changed after you looked at the preview, even a change inside the same setting.
+- **Chat groups survive interruptions.** A move to an invalid group is refused before the chat's project changes, and after a crash between moving a chat to another project and saving its group, the group you chose comes back.
+- **Saves hold up.** Edit checkpoints keep a file's content from before the edit, and a failed cleanup of a recording or a failed attachment save recovers cleanly.
+- **A cancelled message does not launch the browser.** Neither does shutting the app down while it looks for a browser.
+- **File search keeps Japanese and other multibyte text intact** in its results.
+- **No more "rate limited" after the clock moved back.** The app answered the browser extension that way for as long as the computer's clock had been corrected backwards.
+- **A retried Local Control API send** for a chat that was already delivered now answers 409 `already_delivered` instead of leaving a stuck queued input.
+- **Clearer diagnostics.** When Compact & Resume cannot open a Project because an old draft stays in the message box, the report now says how long that draft is and how many briefs the page remembers typing.
+### Thank you
+This release is mostly your work. Thank you:
+- **@Neinndall** for restoring a turn's edited files from the Changed files card (with its warning and Undo in Review), for the chat-title notice, for the per-chat storage choices, and for the report on the misleading storage wording that started them.
+- **@atsu6** for six fixes that keep your data safe when something is interrupted: edit checkpoints, recording cleanup and attachment saves (#2249), the chat-group move checks and crash recovery (#2253, #2256), the settings-import re-check (#2255), the cancelled message that launched a browser (#2254) and Japanese and other multibyte text in file search (#2257), plus the steadier timeline test (#2261).
+- **@lavalava45** for pausing, re-enabling and revealing installed Skills from their cards.
+- **@27mfp** for the recorded metric grids that now show every card.
+- **@Kdevaulo** for confirming the model choice against the page's own control, for the test coverage of silent-chat recovery, and for the careful signed-in diagnostics that keep narrowing down the High-turns-into-Medium problem (#2085).
+- **@debxylen** for keeping Temporary Chats open during recovery.
+- **@k-spit** for the Linux notification click that opens the finished chat's tab.
+- **@rockomania-dot**, **@dashielllubsen** and **@digitalscalvia** for their reports and diagnostics on Compact & Resume (#2159, #2223) and on the model confirmation (#2241); **@domenicomassafra** for the replayed-input report that became the `already_delivered` answer (#2247).
+- **@Haz4rdovisk** for the product reviews of every visible change, and everyone who reviewed, tested and filed an issue this round.
+
+## [2.1.54] — Goal chats that don't stand idle, a tidier Settings, and faster chat updates
+
+A Goal or Loop chat whose Compact & Resume got stuck now goes on by itself, Settings is easier to move around in, a chat shows new messages sooner, and Review lists the files a chat edited.
+
+### 👉 After updating
+
+- Nothing to do. The browser extension updates itself.
+
+### ✨ New
+
+- **Review shows what this chat edited.** The Review panel lists the files this chat changed, newest first, and opens each recorded diff. A deleted file says so, a renamed file's old name shows as missing, and a chat with no recorded edits shows nothing extra.
+- **Settings in five pages for Agents.** The long Agents page is now Goal & Loop, Models, Workers, Tools & access and Browser, each short enough to read.
+- **A GitHub skill can be bigger.** Importing a Skill from GitHub takes up to 256 files and a nested Skill folder, downloads from pinned, checked copies, and an update refuses when you edited any of its files.
+
+### 💪 Better
+
+- **Goal and Loop chats do not stand idle.** When Compact & Resume asked for its summary and none came back, or opened its new chat and never heard from it, the chat now goes on in a new chat from its last saved summary. The same happens when ChatGPT stops saving a very long chat and the page keeps showing an older one.
+- **Compact & Resume in a Project is steadier.** The app now recognises its own restored draft, also when the connector was renamed in ChatGPT, empties the handoff request ChatGPT put back, and says what kept the message box when it still cannot open the Project.
+- **Chats update sooner.** A new message or tool call appears in the open chat in a fraction of a second, and the browser tab is told at once when the app has something for it.
+- **A message you steer into a running answer is marked**, and the time worked before it keeps its meaning ("Worked for 45s · steered").
+- **A long answer keeps its place.** A steered answer that is still streaming stays below your message, a discarded half-written note disappears once ChatGPT drops it, and your sent message no longer shows twice for a moment.
+- **A worker that finished with a tool call alone can be woken again**, and a turn that ends with a generated image or a remounted page closes by itself.
+- **The model picker is steadier.** The app confirms the choice after the picker closes and no longer clicks a second time when the first Enter already changed it.
+- **Remote tools reconnect.** A remote MCP plugin whose server started late or dropped comes back by itself, with a growing wait, and a failed call is never sent again.
+- **Attachments stay while a draft needs them**, and an image whose preview ChatGPT renamed with a time stamp is still sent.
+- **The bundled tunnel client is OpenAI's current 0.0.21**, which adds regional control-plane endpoints (unset by default, so nothing changes unless you set one).
+- **The app's own "continue" after a long turn** is no longer shown as something you sent.
+- **A message sent after a turn** is no longer held for minutes when ChatGPT already finished.
+- **Clearer messages.** The `agents` tool says its workers are separate ChatGPT chats, and a chat that reaches its own 192 MiB storage limit says so instead of blaming the global storage.
+
+### 🛠 Fixed
+
+- **Image previews for a very long chat** say the chat reached its own limit, and the storage warning in the log appears once per chat.
+
+### Thank you
+
+To **@Neinndall** for the steered-answer ordering, the retracted half-written notes, the doubled message bubble, the settled-turn closes for remounted pages and generated images, the attachment fixes, the per-chat storage wording and the faster chat updates; **@atsu6** for the worker wake after a tool-only finish, the attachments that stay while a draft needs them, and Review showing what a chat edited; **@Kdevaulo** for the model and effort picker fixes and the quota-warning fix, and for the careful signed-in diagnostics on #2085; **@Akilaydin** for the report and the fix that brings remote plugins back by themselves; and **@lavalava45** for bigger GitHub Skills. And to **@0xConsole**, **@rockomania-dot**, **@WQuendry**, **@ColinKiiim**, **@artcraftfan1**, **@oysOYSoys**, **@kjm0202**, **@ahmedali5696**, **@dashielllubsen**, **@toannv216-oss**, **@fengnaiouo** and **@ralphchristianeclipse** for their reports and diagnostics, which found the stalled Compact & Resume cases fixed here and the ones still being worked on; and to **@Haz4rdovisk** for the product reviews.
+
 ## [2.1.53] — Compact & Resume in Projects, Goal chats that recover, and safer saves over SSH
 Compact & Resume now works in Projects where the app started chats, a Goal chat no longer stalls after a failed Continue, and saving a file over SSH can no longer lose the original. A message sent while ChatGPT answers goes out on pages in any language.
 

@@ -20,16 +20,17 @@ interface DomApi {
   visibleModelSelection(): { model: string; reasoningEffort?: string } | null;
   hasComposerAttachments(): boolean;
   stopGeneration(current: () => boolean): boolean;
-  inspectModelSettings(current?: () => boolean, failure?: (reason: string) => void): Promise<Array<{id: string; label: string; efforts: string[]}> | null>;
+  inspectModelSettings(current?: () => boolean, failure?: (reason: string) => void, cleanupCurrent?: () => boolean): Promise<Array<{id: string; label: string; efforts: string[]}> | null>;
   send(options?: { acceptanceTimeoutMs?: number; stillCurrent?: () => boolean; beforeSend?: () => Promise<boolean>;
     mention?: { path: string; name: string } | null; explain?: (why: string) => void }): Promise<boolean>;
   selectModelSettings(model: string | null, effort: string | null, current?: () => boolean): Promise<boolean>;
-  uploadImages(images: Array<{ name: string; dataUrl: string }>, current?: () => boolean, draft?: ReturnType<DomApi['captureComposerDraft']>, files?: File[]): Promise<boolean>;
+  uploadImages(images: Array<{ name: string; dataUrl: string }>, current?: () => boolean, draft?: ReturnType<DomApi['captureComposerDraft']>, files?: File[], onFailure?: (reason: string) => void): Promise<boolean>;
   messages(): Array<{ id: string; role: 'user' | 'assistant'; text: string; turnId: string | null }>;
   turns(): Array<{ id: string | null; role: string; node: HTMLElement; nodes: HTMLElement[] }>;
   toolBlocks(turn: ReturnType<DomApi['turns']>[number]): HTMLElement[];
   hideActivity(turn: ReturnType<DomApi['turns']>[number], covered: HTMLElement[]): void;
   sidebarListsProject(id: string): boolean | null;
+  confirmedConversationTitle(id: string): string | null;
 }
 let dom: JSDOM;
 let document: Document;
@@ -58,6 +59,50 @@ function user(text: string) {
   message.textContent = text;
   section.append(message); document.body.append(section);
 }
+
+it('confirms titles only from the exact visible conversation and sidebar row', () => {
+  const previous = '11111111-1111-4111-8111-111111111111';
+  const current = '22222222-2222-4222-8222-222222222222';
+  dom.window.history.replaceState(null, '', '/c/' + previous);
+  document.title = 'Old name - ChatGPT';
+  document.body.insertAdjacentHTML('beforeend',
+    '<a data-sidebar-item="true" href="/c/' + previous + '"><span dir="auto">Old name</span></a>');
+  expect(api.confirmedConversationTitle(previous)).toBe('Old name');
+
+  dom.window.history.replaceState(null, '', '/g/project/c/' + current);
+  expect(api.confirmedConversationTitle(previous)).toBeNull();
+  expect(api.confirmedConversationTitle(current)).toBeNull();
+  document.body.insertAdjacentHTML('beforeend',
+    '<a data-sidebar-item="true" href="/g/project/c/' + current + '"><span dir="auto">New name</span></a>');
+  expect(api.confirmedConversationTitle(current)).toBeNull();
+  document.title = 'New name - ChatGPT';
+  expect(api.confirmedConversationTitle(current)).toBe('New name');
+  const row = document.querySelector<HTMLAnchorElement>('a[href$="' + current + '"]')!;
+  row.title = 'New name';
+  const label = row.querySelector('span')!;
+  label.textContent = 'Stale name';
+  expect(api.confirmedConversationTitle(current)).toBeNull();
+  label.textContent = '';
+  expect(api.confirmedConversationTitle(current)).toBe('New name');
+  label.textContent = 'New name';
+  row.title = 'Stale name';
+  expect(api.confirmedConversationTitle(current)).toBeNull();
+  row.title = 'New name';
+  expect(api.confirmedConversationTitle(current)).toBe('New name');
+  row.hidden = true;
+  expect(api.confirmedConversationTitle(current)).toBeNull();
+  row.hidden = false;
+  row.append(document.createElement('input'));
+  expect(api.confirmedConversationTitle(current)).toBeNull();
+  row.remove();
+  Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
+  document.body.insertAdjacentHTML('beforeend',
+    '<nav><a href="/c/' + current + '"><span dir="auto">New name</span></a></nav>');
+  expect(api.confirmedConversationTitle(current)).toBe('New name');
+  document.body.insertAdjacentHTML('beforeend',
+    '<nav><a href="/c/' + current + '"><span dir="auto">Older name</span></a></nav>');
+  expect(api.confirmedConversationTitle(current)).toBeNull();
+});
 
 it('reads the September search-unit renderer without legacy message attributes', () => {
   const turn = document.createElement('div');
@@ -524,9 +569,83 @@ describe('native Project entry readiness', () => {
     if (cleared) expect(box.textContent).toBe('');
     else {
       // What kept it is said in the reason (#2159): a person's words and a brief this page never typed are not the same thing.
-      expect(failure).toHaveBeenCalledWith(`transition-timeout:last=composer-not-ready:draft=${kind === 'person' ? 'other' : 'brief-foreign'}:clears=0:chips=0`);
+      // A brief also says how long the kept draft is and how many briefs this page remembers typing, with their
+      // lengths, never any of the text: a draft that is not one of those lengths was rewritten on its way back.
+      const compact = (text: string) => text.replace(/\\(?=\r?\n)/g, '').replace(/\\(?=[!-/:-@[-`{-~])/g, '').replace(/\s+/g, '');
+      const size = kind === 'person' ? '' : kind === 'foreign' ? `:len=${compact(left).length}:typed=0`
+        : `:len=${compact(left).length}:typed=1:lens=${compact(brief).length}`;
+      expect(failure).toHaveBeenCalledWith(`transition-timeout:last=composer-not-ready:draft=${kind === 'person' ? 'other' : 'brief-foreign'}:clears=0:chips=0${size}`);
       expect(box.textContent?.length).toBeGreaterThan(0);
     }
+  });
+  it('names the lengths of the four briefs this page typed most recently, newest first, when it keeps a brief (#2159)', async () => {
+    const { resumeBootstrapText } = await import('../src/main/session/handoff.js');
+    const brief = resumeBootstrapText('# TASK — the original goal\n\nShip the mail service.', 'pTYR0VjLJ5Xtz2FHFqajqA');
+    dom.window.localStorage.setItem('clf-typed-briefs-v1', JSON.stringify(['101:a', '102:b', '103:c', '104:d', '105:e']));
+    const link = sourceLink();
+    box.textContent = '';
+    link.addEventListener('click', event => {
+      event.preventDefault();
+      dom.reconfigure({ url: projectUrl });
+      box.replaceChildren(...brief.split(/\n\n/).map(part => { const p = document.createElement('p'); p.textContent = part; return p; }));
+    });
+    const failure = vi.fn();
+    const entered = api.enterProject(entry, undefined, failure);
+    await vi.advanceTimersByTimeAsync(12_500);
+    expect(await entered).toBe(false);
+    expect(failure).toHaveBeenCalledWith(`transition-timeout:last=composer-not-ready:draft=brief-foreign:clears=0:chips=0:len=${brief.replace(/\s+/g, '').length}:typed=5:lens=105/104/103/102`);
+  });
+  it('adds no numbers to a reason that is not about a draft the app knows, even when the editor holds a brief (#2159)', async () => {
+    const { resumeBootstrapText } = await import('../src/main/session/handoff.js');
+    const brief = resumeBootstrapText('# TASK — the original goal\n\nShip the mail service.', 'pTYR0VjLJ5Xtz2FHFqajqA');
+    const link = sourceLink();
+    box.textContent = '';
+    link.addEventListener('click', event => {
+      event.preventDefault();
+      dom.reconfigure({ url: projectUrl });
+      box.replaceChildren(...brief.split(/\n\n/).map(part => { const p = document.createElement('p'); p.textContent = part; return p; }));
+      box.setAttribute('contenteditable', 'false');
+    });
+    const failure = vi.fn();
+    const entered = api.enterProject(entry, undefined, failure);
+    await vi.advanceTimersByTimeAsync(12_500);
+    expect(await entered).toBe(false);
+    expect(failure).toHaveBeenCalledWith('transition-timeout:last=composer-not-ready:draft=readonly:clears=0:chips=0');
+  });
+  it('lists a brief typed again as the newest one even when the page storage is unavailable (#2159)', async () => {
+    const { resumeBootstrapText } = await import('../src/main/session/handoff.js');
+    const first = resumeBootstrapText('# TASK — A\n\nShip.', 'pTYR0VjLJ5Xtz2FHFqajqA');
+    const second = resumeBootstrapText('# TASK — B, a longer goal\n\nShip the mail service now.', 'pTYR0VjLJ5Xtz2FHFqajqA');
+    const compact = (text: string) => text.replace(/\s+/g, '').length;
+    expect(compact(first)).not.toBe(compact(second));
+    document.execCommand = (command: string, _ui?: boolean, value?: string) => {
+      const selection = document.getSelection();
+      const range = selection?.rangeCount ? selection.getRangeAt(0) : null;
+      if (!range) return false;
+      if (command === 'delete') { range.deleteContents(); return true; }
+      if (command !== 'insertHTML') return false;
+      range.deleteContents();
+      const template = document.createElement('template');
+      template.innerHTML = value || '';
+      range.insertNode(template.content);
+      return true;
+    };
+    vi.spyOn(dom.window.Storage.prototype, 'getItem').mockImplementation(() => { throw new Error('storage unavailable'); });
+    vi.spyOn(dom.window.Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('storage unavailable'); });
+    const link = sourceLink();
+    box.textContent = '';
+    for (const text of [first, second, first]) { expect(api.insertPrompt(text, true)).toBe(true); box.textContent = ''; }
+    const kept = `${first}\n\nAlso check the SMTP port.`;
+    link.addEventListener('click', event => {
+      event.preventDefault();
+      dom.reconfigure({ url: projectUrl });
+      box.replaceChildren(...kept.split(/\n\n/).map(part => { const p = document.createElement('p'); p.textContent = part; return p; }));
+    });
+    const failure = vi.fn();
+    const entered = api.enterProject(entry, undefined, failure);
+    await vi.advanceTimersByTimeAsync(12_500);
+    expect(await entered).toBe(false);
+    expect(failure).toHaveBeenCalledWith(`transition-timeout:last=composer-not-ready:draft=brief-foreign:clears=0:chips=0:len=${compact(kept)}:typed=2:lens=${compact(first)}/${compact(second)}`);
   });
 
   // 2026-11-12 (Windows VM, Project chat started through the app): ChatGPT also keeps the Project home's text
@@ -569,7 +688,7 @@ describe('native Project entry readiness', () => {
     expect(await entered).toBe(cleared);
     if (cleared) expect(box.textContent).toBe('');
     else {
-      expect(failure).toHaveBeenCalledWith('transition-timeout:last=composer-not-ready:draft=context-foreign:clears=0:chips=0');
+      expect(failure).toHaveBeenCalledWith(expect.stringMatching(/^transition-timeout:last=composer-not-ready:draft=context-foreign:clears=0:chips=0:len=\d+:typed=\d+(:lens=\d+(\/\d+)*)?$/));
       expect(box.textContent?.length).toBeGreaterThan(0);
     }
   });
@@ -618,7 +737,7 @@ describe('native Project entry readiness', () => {
     await vi.advanceTimersByTimeAsync(12_500);
     expect(await entered).toBe(cleared);
     // The app knows this brief and still gave up: the reason says it was the limit on clears, not the recognition.
-    if (!cleared) expect(failure).toHaveBeenCalledWith('transition-timeout:last=composer-not-ready:draft=brief-own:clears=3:chips=0');
+    if (!cleared) expect(failure).toHaveBeenCalledWith(expect.stringMatching(/^transition-timeout:last=composer-not-ready:draft=brief-own:clears=3:chips=0:len=\d+:typed=\d+(:lens=\d+(\/\d+)*)?$/));
   });
 
   // #2159 (2.1.53, the reporter's Project home): the draft ChatGPT keeps ends with the connector mention as a chip that
@@ -673,7 +792,7 @@ describe('native Project entry readiness', () => {
     expect(await entered).toBe(cleared);
     if (cleared) expect(box.textContent).toBe('');
     else {
-      expect(failure).toHaveBeenCalledWith(`transition-timeout:last=composer-not-ready:draft=${kind}:clears=0:chips=${chips}`);
+      expect(failure).toHaveBeenCalledWith(expect.stringMatching(new RegExp(`^transition-timeout:last=composer-not-ready:draft=${kind}:clears=0:chips=${chips}:len=\\d+:typed=1:lens=\\d+$`)));
       expect(box.textContent?.length).toBeGreaterThan(0);
     }
   });
@@ -779,7 +898,7 @@ describe('native Project entry readiness', () => {
     expect(await entered).toBe(cleared);
     expect(clicks).toBe(cleared ? 1 : 0);
     if (!cleared) {
-      expect(failure).toHaveBeenCalledWith('source-ready-timeout:last=source-not-ready:draft=handoff-foreign:clears=0:chips=0');
+      expect(failure).toHaveBeenCalledWith(expect.stringMatching(/^source-ready-timeout:last=source-not-ready:draft=handoff-foreign:clears=0:chips=0:len=\d+:typed=\d+(:lens=\d+(\/\d+)*)?$/));
       expect(box.textContent?.length).toBeGreaterThan(0);
     }
   });
@@ -1402,6 +1521,88 @@ describe('native image readiness', () => {
     expect(api.hasComposerAttachments()).toBe(true);
     draft.dispose();
   });
+  it.each([['Attached text(1).txt', true], ['Attached text-other.txt', false]])('matches the first collision-renamed tile only when it belongs to the untouched upload (%s)', async (name, expected) => {
+    const input = upload(); input.accept = '';
+    const draft = api.captureComposerDraft('Exact app prompt');
+    const authorize = vi.fn(async () => true);
+    const click = vi.fn(() => user('Exact app prompt'));
+    button.addEventListener('click', click);
+    input.addEventListener('change', () => {
+      const host = document.createElement('div'); host.setAttribute('data-composer-attachments', '');
+      host.innerHTML = `<span><span><span>${name}</span><button type="button" aria-label="${name}"></button></span><button type="button" aria-label="Remover ${name}"></button></span>`;
+      input.form!.append(host);
+    });
+    const file = new dom.window.File(['exact bytes'], 'Attached text.txt', { type: 'text/plain' });
+    const refusal = vi.fn();
+    const delivery = api.uploadImages([], () => true, draft, [file], refusal).then(ready => ready && draft.current() && api.send({ beforeSend: authorize }));
+    // Advance the bounded upload deadline even for the success case, so main
+    // fails an assertion rather than hanging at the real test timeout.
+    await vi.advanceTimersByTimeAsync(600000);
+    await expect(delivery).resolves.toBe(expected);
+    expect(authorize).toHaveBeenCalledTimes(expected ? 1 : 0);
+    expect(click).toHaveBeenCalledTimes(expected ? 1 : 0);
+    if (expected) expect(refusal).not.toHaveBeenCalled();
+    else expect(refusal).toHaveBeenCalledExactlyOnceWith('attachment-tile-unconfirmed');
+    draft.dispose();
+  });
+  it.each([
+    { scenario: 'competing collision matches', names: ['report.txt', 'report(1).txt'], tiles: ['report(1).txt', 'report(2).txt'] },
+    { scenario: 'two files sharing one candidate', names: ['report.txt', 'report.txt'], tiles: ['report(1).txt', 'other.txt'] },
+  ])('refuses equal-count collision ambiguity ($scenario)', async ({ names, tiles }) => {
+    const input = upload(); input.accept = '';
+    const draft = api.captureComposerDraft('Exact app prompt');
+    const record = vi.spyOn(draft, 'attachments');
+    const authorize = vi.fn(async () => true);
+    const click = vi.fn();
+    const refusal = vi.fn();
+    button.addEventListener('click', click);
+    input.addEventListener('change', () => {
+      const host = document.createElement('div'); host.setAttribute('data-composer-attachments', '');
+      host.innerHTML = tiles.map(name => `<span><span><span>${name}</span><button type="button" aria-label="${name}"></button></span><button type="button" aria-label="Remover ${name}"></button></span>`).join('');
+      input.form!.append(host);
+    });
+    const files = names.map((name, index) => new dom.window.File([`file ${index}`], name, { type: 'text/plain' }));
+    try {
+      const uploaded = api.uploadImages([], () => true, draft, files, refusal);
+      const delivery = uploaded.then(ready => ready && draft.current() && api.send({ beforeSend: authorize }));
+      await vi.advanceTimersByTimeAsync(600000);
+      await expect(uploaded).resolves.toBe(false);
+      await expect(delivery).resolves.toBe(false);
+      expect(refusal).toHaveBeenCalledExactlyOnceWith('attachment-tile-unconfirmed');
+      expect(record).not.toHaveBeenCalled();
+      expect(authorize).not.toHaveBeenCalled();
+      expect(click).not.toHaveBeenCalled();
+    } finally { draft.dispose(); }
+  });
+  it('refuses a collision-renamed tile when the composer text changes during upload', async () => {
+    const input = upload(); input.accept = '';
+    const draft = api.captureComposerDraft('Exact app prompt');
+    const record = vi.spyOn(draft, 'attachments');
+    const authorize = vi.fn(async () => true);
+    const click = vi.fn();
+    const refusal = vi.fn();
+    button.addEventListener('click', click);
+    const file = new dom.window.File(['exact bytes'], 'report.txt', { type: 'text/plain' });
+    try {
+      const uploaded = api.uploadImages([], () => true, draft, [file], refusal);
+      const delivery = uploaded.then(ready => ready && draft.current() && api.send({ beforeSend: authorize }));
+      const settled = vi.fn(); void uploaded.then(settled);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(settled).not.toHaveBeenCalled();
+      box.textContent = 'New user draft';
+      const host = document.createElement('div'); host.setAttribute('data-composer-attachments', '');
+      host.innerHTML = '<span><span><span>report(1).txt</span><button type="button" aria-label="report(1).txt"></button></span><button type="button" aria-label="Remover report(1).txt"></button></span>';
+      input.form!.append(host);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(settled).toHaveBeenCalledExactlyOnceWith(false);
+      await expect(delivery).resolves.toBe(false);
+      expect(refusal).toHaveBeenCalledExactlyOnceWith('attachment-draft-changed');
+      expect(record).not.toHaveBeenCalled();
+      expect(authorize).not.toHaveBeenCalled();
+      expect(click).not.toHaveBeenCalled();
+      expect(box.textContent).toBe('New user draft');
+    } finally { draft.dispose(); }
+  });
   it.each([['a different name repeated', 'other.zipother.zip'], ['the name and more', 'notes.zip (copy)'], ['the name three times', 'notes.zipnotes.zipnotes.zip']])(
     'still refuses an open label that is not the shown name or exactly it twice (%s)', (_case, label) => {
       const host = document.createElement('div'); host.setAttribute('data-composer-attachments', '');
@@ -1525,7 +1726,9 @@ describe('native image readiness', () => {
     if (reason === 'duplicate') input.after(input.cloneNode());
     if (reason === 'disabled') input.disabled = true;
     if (reason === 'foreign') document.body.append(input);
-    expect(await api.uploadImages([{ name: 'app.webp', dataUrl: 'data:image/webp;base64,YQ==' }])).toBe(false);
+    const report = vi.fn();
+    expect(await api.uploadImages([{ name: 'app.webp', dataUrl: 'data:image/webp;base64,YQ==' }], undefined, undefined, [], report)).toBe(false);
+    expect(report).toHaveBeenCalledExactlyOnceWith('attachment-input-unavailable');
     expect(changed).not.toHaveBeenCalled();
   });
   it.each(['rename', 'replacement', 'extra file', 'cancel'])('retains exact image upload nodes across %s while processing', async change => {
@@ -1537,7 +1740,8 @@ describe('native image readiness', () => {
       document.querySelector('form')!.append(tile);
       button.setAttribute('aria-disabled', 'true');
     });
-    const uploaded = api.uploadImages([{ name: 'app.webp', dataUrl: 'data:image/webp;base64,YQ==' }], () => current);
+    const report = vi.fn();
+    const uploaded = api.uploadImages([{ name: 'app.webp', dataUrl: 'data:image/webp;base64,YQ==' }], () => current, undefined, [], report);
     await vi.advanceTimersByTimeAsync(0);
     if (change === 'rename') tile.setAttribute('aria-label', 'Remove file 1: app(1).webp');
     if (change === 'replacement') tile.replaceWith(tile.cloneNode(true));
@@ -1547,6 +1751,8 @@ describe('native image readiness', () => {
     await vi.advanceTimersByTimeAsync(0);
     await vi.advanceTimersByTimeAsync(60000);
     expect(await uploaded).toBe(change === 'rename');
+    if (change === 'rename') expect(report).not.toHaveBeenCalled();
+    else expect(report).toHaveBeenCalledExactlyOnceWith(change === 'replacement' ? 'attachment-tile-ownership-changed' : change === 'extra file' ? 'attachment-extra-tiles' : 'attachment-target-changed');
   });
   it('waits for ARIA-only Send readiness after an attachment tile appears', async () => {
     const input = upload();

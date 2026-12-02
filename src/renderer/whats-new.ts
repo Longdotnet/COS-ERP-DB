@@ -14,6 +14,42 @@ interface Highlight { icon: string; title: () => string; text: () => string }
 interface Release { lead: () => string; highlights: Highlight[] }
 
 const RELEASES: Readonly<Record<string, Release>> = {
+  '2.1.57': {
+    lead: () => t("Linux windows that stay reachable, file names that stay whole, uploads that no longer stick, and commands that say how they ended."),
+    highlights: [
+      { icon: 'i-folder', title: () => t("Files keep their names"), text: () => t("A backslash in a file name is kept on macOS and Linux, and one unreadable name no longer empties the Git panel.") },
+      { icon: 'i-retry', title: () => t("Uploads no longer stick"), text: () => t("A message goes out when ChatGPT renames an uploaded file, for example to report(1).md.") },
+      { icon: 'i-lock', title: () => t("Linux keeps the app reachable"), text: () => t("Closing the window on a desktop without a tray minimizes it instead of hiding it.") },
+      { icon: 'i-terminal', title: () => t("Commands say how they ended"), text: () => t("A command killed by a signal now reports 128 plus the signal number.") }
+    ]
+  },
+  '2.1.56': {
+    lead: () => t("Stuck turns you can end, Goal chats that don't stall, a steadier model choice, and long recordings that open fast."),
+    highlights: [
+      { icon: 'i-stop', title: () => t("Stop ends a stuck turn"), text: () => t("A Stop for a turn no browser page holds now ends it, so queued messages go out again.") },
+      { icon: 'i-agents', title: () => t("Goal chats don't stall"), text: () => t("A short answer that ends while Goal is still sending its last message now gets its next message.") },
+      { icon: 'i-gear', title: () => t("A steadier model choice"), text: () => t("A reasoning level you ask for opens the chat directly, and a native Enter that already set it counts.") },
+      { icon: 'i-bolt', title: () => t("Long recordings open fast"), text: () => t("A very long chat's recording opens in under a second, not minutes, and no line is dropped.") }
+    ]
+  },
+  '2.1.55': {
+    lead: () => t("Restore a turn's edited files, manage Skills from their cards, free storage per chat, and safer saves after a crash."),
+    highlights: [
+      { icon: 'i-retry', title: () => t("Restore a turn"), text: () => t("Changed files can put a turn's edited files back, with Undo in Review.") },
+      { icon: 'i-skill', title: () => t("Manage installed Skills"), text: () => t("Pause, re-enable or reveal an installed Skill from its card menu.") },
+      { icon: 'i-chart', title: () => t("Free space per chat"), text: () => t("The storage dialog shows what one chat uses and frees its images or long texts.") },
+      { icon: 'i-lock', title: () => t("Safer after a crash"), text: () => t("Chat groups, settings imports and edit checkpoints stay consistent when a save or move is interrupted.") }
+    ]
+  },
+  '2.1.54': {
+    lead: () => t("Goal chats that don't stand idle, a tidier Settings, faster chat updates, and the files a chat edited."),
+    highlights: [
+      { icon: 'i-agents', title: () => t("Goal chats don't stand idle"), text: () => t("A Goal or Loop chat whose Compact & Resume got stuck goes on from its saved summary.") },
+      { icon: 'i-gear', title: () => t("A tidier Settings"), text: () => t("Agents settings are split into five short pages instead of one very long one.") },
+      { icon: 'i-retry', title: () => t("Chats update faster"), text: () => t("A new message or tool call shows up in the open chat much sooner.") },
+      { icon: 'i-git-diff', title: () => t("What a chat edited"), text: () => t("Review lists the files this chat changed and opens each recorded diff.") }
+    ]
+  },
   '2.1.53': {
     lead: () => t("Compact & Resume in Projects, Goal chats that recover, and safer saves over SSH."),
     highlights: [

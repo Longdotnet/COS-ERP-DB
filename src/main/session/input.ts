@@ -327,7 +327,9 @@ export async function sessionInputPolicy(sessionId: string, observedActivity?: I
   if (current?.conversationId !== session.conversationId || current?.activeTurnId !== session.activeTurnId)
     return { queueAtFinish: false, canInject: false, injectionTurnId: null, directTurn: null, browserAllowed: false, settled: false };
   const terminal = end?.kind === 'turn_end' && !!end.turnId && end.outcome !== 'unknown';
-  const settled = (terminal && ((end.outcome === 'completed' && !activity.possible && !activity.exact) ||
+  // A stalled end ("no visible progress for ten minutes") settles like a completed one, but only once nothing can still be
+  // working: a message typed into that turn went by tool and no completed end would ever release it (#2284, 8 h 38 min).
+  const settled = (terminal && (((end.outcome === 'completed' || end.outcome === 'stalled') && !activity.possible && !activity.exact) ||
     (end.outcome === 'failed' && end.reason === 'thinking_failed'))) ||
     (!astra && !!completed && !activity.possible && !activity.exact);
   const executing = inFlightToolCalls(session.conversationId) > 0;
@@ -2190,7 +2192,7 @@ export function pendingBrowserInputs(): Promise<Array<{ id: string; conversation
       if (!(await browserInputAllowed(entry))) { pauseScheduledPickup(); continue; }
       try {
         const conversationId = await target(entry);
-        // A worker chat this app archived in ChatGPT has no message box until it is restored (#1701).
+        // A message to a worker chat archived here waits for its restore gate (#1701).
         if (conversationId && !readyForWake(conversationId)) { pauseScheduledPickup(); continue; }
         // A new chat of a project with a native ChatGPT Project opens in that Project and nowhere
         // else: it waits while the Project is being created or could not be, never the root.

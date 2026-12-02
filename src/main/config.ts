@@ -111,7 +111,8 @@ const DEFAULT_SESSIONS: SessionSettings = {
   // so a default that did not already satisfy that relation would be a state the UI cannot
   // produce: the red line would move the first time anyone opened the panel and saved.
   limitTokens: Math.round((DEFAULT_CONTEXT_WINDOW * 4) / 3),
-  storageLimitGiB: DEFAULT_RECORDING_STORAGE_GIB
+  storageLimitGiB: DEFAULT_RECORDING_STORAGE_GIB,
+  checkWebChatTitles: false
 };
 
 /**
@@ -295,7 +296,7 @@ const capabilitiesSchema = z
  * honour in front of the model.
  */
 export const MAX_MCP_INSTRUCTIONS_CHARS = 4000;
-const DEFAULT_MCP = { instructions: '', persistentUrls: false } as const;
+const DEFAULT_MCP = { instructions: '', persistentUrls: false, suppressUnattributedNotices: false } as const;
 /** Off for fresh installs and for every config written before the switches existed. */
 const DEFAULT_CONTROL_API = { enabled: false, allowActions: false } as const;
 /** Off for fresh installs and for every config written before the switch existed. */
@@ -499,14 +500,18 @@ const configSchema = z.object({
         .optional()
         .default(DEFAULT_SESSIONS.advisoryTokens),
       limitTokens: z.number().int().min(10_000).max(4_000_000).optional().default(DEFAULT_SESSIONS.limitTokens),
-      storageLimitGiB: recordingStorageLimit.catch(DEFAULT_RECORDING_STORAGE_GIB)
+      storageLimitGiB: recordingStorageLimit.catch(DEFAULT_RECORDING_STORAGE_GIB),
+      checkWebChatTitles: z.boolean().default(false).catch(() => {
+        logWarn('config: repaired invalid Web title check setting (defaulted to off)');
+        return false;
+      })
     })
     // `record` and `retainDays` remain readable for old configs and wire compatibility, but
     // they are no longer user choices. Normalizing here covers disk load, renderer saves,
     // extension/config writers and direct updateConfig callers at one boundary.
     .transform((sessions) => ({ ...sessions, record: true, retainDays: 0 }))
     .optional()
-    .default({ ...DEFAULT_SESSIONS, storageLimitGiB: DEFAULT_RECORDING_STORAGE_GIB }),
+    .default({ ...DEFAULT_SESSIONS, storageLimitGiB: DEFAULT_RECORDING_STORAGE_GIB, checkWebChatTitles: false }),
   compaction: z
     .object({
       auto: z.boolean().optional().default(DEFAULT_COMPACTION.auto),
@@ -655,7 +660,8 @@ const configSchema = z.object({
         .transform((value) => value.slice(0, MAX_MCP_INSTRUCTIONS_CHARS).trim())
         .catch(DEFAULT_MCP.instructions),
       // Opt-in only: a malformed value repairs to off, the rotating default.
-      persistentUrls: z.boolean().optional().default(false).catch(false)
+      persistentUrls: z.boolean().optional().default(false).catch(false),
+      suppressUnattributedNotices: z.boolean().optional().default(false).catch(false)
     })
     .optional()
     .default({ ...DEFAULT_MCP })

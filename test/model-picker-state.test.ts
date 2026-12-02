@@ -58,6 +58,7 @@ function fixture(versionCaption = '', closeDelay: number | null = 0) {
   (trigger as any).__reactFiber$test = { memoizedProps: props, return: null };
   const actions = vi.fn();
   let frozen = false;
+  const unreachable = new Set<string>(), disabled = new Set<string>();
   const render = () => {
     let panel = doc.querySelector('[data-testid="composer-intelligence-picker-content"]') as HTMLElement;
     if (!panel) { panel = doc.createElement('div'); panel.dataset.testid = 'composer-intelligence-picker-content'; doc.body.append(panel); }
@@ -66,7 +67,9 @@ function fixture(versionCaption = '', closeDelay: number | null = 0) {
     panel.querySelector('[aria-expanded]')!.addEventListener('click', () => {
       panel.innerHTML = '';
       for (const version of versions) {
+        if (unreachable.has(version.id)) continue;
         const row = doc.createElement('div'); row.setAttribute('role', 'menuitemradio');
+        if (disabled.has(version.id)) row.setAttribute('aria-disabled', 'true');
         const content = doc.createElement('div'), heading = doc.createElement('div'), name = doc.createElement('div');
         name.textContent = version.displayTextForIntelligence; heading.append(name); content.append(heading); row.append(content);
         if (versionCaption) { const caption = doc.createElement('div'); caption.textContent = versionCaption; content.append(caption); }
@@ -91,7 +94,7 @@ function fixture(versionCaption = '', closeDelay: number | null = 0) {
     if (closeDelay) win.setTimeout(close, closeDelay); else close();
   });
   win.eval(fiberSource); win.eval(domSource);
-  return { api: (win as any).CLF_DOM, state, props, selections, versions, actions, freeze: () => { frozen = true; } };
+  return { api: (win as any).CLF_DOM, state, props, selections, versions, actions, unreachable, disabled, freeze: () => { frozen = true; } };
 }
 it('confirms the exact selected pair without moving through other model versions', async () => {
   const f = fixture('', 30);
@@ -100,6 +103,42 @@ it('confirms the exact selected pair without moving through other model versions
   expect(f.actions).not.toHaveBeenCalled();
   expect(f.state.currentBucket).toBe(2);
   expect(page.window.document.querySelector('[data-testid="composer-intelligence-picker-content"]')).toBeNull();
+});
+it('collects the complete catalog during an already required selection without extra picker actions', async () => {
+  const baseline = fixture();
+  expect(await baseline.api.selectModelSettings('future-model', 'ultra')).toBe(true);
+  const actions = baseline.actions.mock.calls.slice();
+  page.window.close();
+  const f = fixture(), catalog = vi.fn();
+  expect(await f.api.selectModelSettings('future-model', 'ultra', () => true, undefined, catalog)).toBe(true);
+  expect(f.actions.mock.calls).toEqual(actions);
+  expect(catalog).toHaveBeenCalledExactlyOnceWith([
+    { id: 'gpt-5-6-thinking', label: 'GPT-5.6 Sol', efforts: ['medium', 'high'], aliases: ['gpt-5-6-thinking'] },
+    { id: 'future-model', label: 'Neues Modell', efforts: ['low', 'ultra'], aliases: ['future-model'] }
+  ]);
+});
+it('never opens the picker solely to collect a catalog for an already confirmed selection', async () => {
+  const f = fixture(), catalog = vi.fn(), opened = vi.fn();
+  page.window.document.querySelector('button')!.addEventListener('keydown', opened);
+  expect(await f.api.selectModelSettings('gpt-5-6-thinking', 'high', () => true, undefined, catalog)).toBe(true);
+  expect(opened).not.toHaveBeenCalled(); expect(catalog).not.toHaveBeenCalled();
+});
+it.each(['effort', 'model'] as const)('does not enumerate solely to collect a catalog for a direct opening-version %s selection', async kind => {
+  const f = fixture(), catalog = vi.fn(), reports: unknown[] = [];
+  f.unreachable.add('latest');
+  if (kind === 'model') f.selections[0]![2]!.availability = { status: 'available' };
+  expect(await f.api.selectModelSettings(kind === 'model' ? 'gpt-6-pro' : 'gpt-5-6-thinking', kind === 'model' ? null : 'medium', () => true, (value: unknown) => reports.push(value), catalog)).toBe(true);
+  expect(f.actions).not.toHaveBeenCalledWith('version');
+  expect(reports).not.toContainEqual(expect.objectContaining({ phase: 'enumerate-version' }));
+  expect(catalog).not.toHaveBeenCalled();
+});
+it('does not collect a catalog when native selection fails after closing', async () => {
+  const f = fixture(), catalog = vi.fn();
+  page.window.document.addEventListener('keydown', event => {
+    if (event.key === 'Escape') { f.state.currentBucket = 10; f.state.currentSelection = f.selections[1]![0]!; }
+  });
+  expect(await f.api.selectModelSettings('future-model', 'ultra', () => true, undefined, catalog)).toBe(false);
+  expect(catalog).not.toHaveBeenCalled();
 });
 // #1086 (2.1.41, Windows VM): worker tabs open with the model in their address and ChatGPT applies
 // it, but the picker was opened anyway to prove it. In a hidden, throttled worker tab its closing
@@ -252,11 +291,90 @@ it('rejects success when the post-close picker state becomes unreadable', async 
 // A route-owned native reasoning trigger provides independent machine evidence:
 // Fiber can keep High while the native control changes to Medium.
 function nativeReasoningTrigger() {
-  const trigger = page.window.document.querySelector('form button')!;
+  const trigger = page.window.document.querySelector<HTMLButtonElement>('form button')!;
   trigger.setAttribute('data-composer-navigation-target', 'reasoning');
   trigger.setAttribute('data-selected-reasoning-effort', 'high');
   return trigger;
 }
+it.each([['en', 'Medium'], ['ru', 'Средний']] as const)('does not passively confirm Fiber High against an owned native Medium (%s)', async (lang, caption) => {
+  const f = fixture(), doc = page.window.document, trigger = nativeReasoningTrigger();
+  doc.documentElement.lang = lang;
+  trigger.textContent = caption;
+  trigger.setAttribute('data-selected-reasoning-effort', 'medium');
+  const diagnostics: unknown[] = [];
+  expect(await f.api.selectModelSettings('gpt-5-6-thinking', 'high', () => true,
+    (record: unknown) => diagnostics.push(record))).toBe(false);
+  expect(trigger.getAttribute('data-clf-picker-route')).toBe(page.window.location.pathname);
+  expect(f.state.currentSelection.thinkingEffort).toBe('extended');
+  expect(modelSelectionDiagnostic.parse(diagnostics.at(-1))).toMatchObject({ outcome: 'failed', failure: 'changed', failedPhase: 'close', closed: true, selected: { model: 'gpt-5-6-thinking', effort: 'high' }, after: { model: 'gpt-5-6-thinking', effort: 'high' } });
+  expect(doc.querySelector('[data-testid="composer-intelligence-picker-content"]')).toBeNull();
+});
+it('keeps consistent native High on the passive path without opening a picker', async () => {
+  const f = fixture('', null), trigger = nativeReasoningTrigger();
+  const opened = vi.fn();
+  trigger.addEventListener('keydown', opened);
+  expect(await f.api.selectModelSettings('gpt-5-6-thinking', 'high')).toBe(true);
+  expect(opened).not.toHaveBeenCalled();
+  expect(page.window.document.querySelector('[data-testid="composer-intelligence-picker-content"]')).toBeNull();
+});
+it('rechecks a contradictory passive selection through the owned picker', async () => {
+  const f = fixture(), trigger = nativeReasoningTrigger();
+  trigger.setAttribute('data-selected-reasoning-effort', 'medium');
+  const opened = vi.fn(() => trigger.setAttribute('data-selected-reasoning-effort', 'high'));
+  trigger.addEventListener('keydown', event => { if (event.key === 'Enter') opened(); });
+  expect(await f.api.selectModelSettings('gpt-5-6-thinking', 'high')).toBe(true);
+  expect(opened).toHaveBeenCalledTimes(1);
+  expect(page.window.document.querySelector('[data-testid="composer-intelligence-picker-content"]')).toBeNull();
+});
+it('does not forget contradictory passive native evidence when the picker opens', async () => {
+  const f = fixture(), trigger = nativeReasoningTrigger();
+  trigger.setAttribute('data-selected-reasoning-effort', 'medium');
+  trigger.addEventListener('keydown', event => {
+    if (event.key === 'Enter') trigger.removeAttribute('data-composer-navigation-target');
+  });
+  expect(await f.api.selectModelSettings('gpt-5-6-thinking', 'high')).toBe(false);
+  expect(f.api.modelSelectionFailure()).toContain('after closing');
+});
+it.each([false, true])('retains native ownership lost during the first read (open=%s)', async initiallyOpen => {
+  const f = fixture(), win = page.window, trigger = nativeReasoningTrigger();
+  expect(await f.api.selectModelSettings('gpt-5-6-thinking', 'high')).toBe(true);
+  expect(trigger.getAttribute('data-clf-picker-route')).toBe(win.location.pathname);
+  trigger.setAttribute('data-selected-reasoning-effort', 'medium');
+  if (initiallyOpen) trigger.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Enter' }));
+  const post = win.postMessage;
+  let lost = false;
+  win.postMessage = (data: any, ...args: any[]) => {
+    if (!lost && data?.source === 'clf-picker-ask') {
+      lost = true;
+      trigger.removeAttribute('data-composer-navigation-target');
+    }
+    return (post as any).call(win, data, ...args);
+  };
+  const diagnostics: unknown[] = [];
+  expect(await f.api.selectModelSettings('gpt-5-6-thinking', 'high', () => true,
+    (record: unknown) => diagnostics.push(record))).toBe(false);
+  expect(lost).toBe(true);
+  expect(modelSelectionDiagnostic.parse(diagnostics.at(-1))).toMatchObject({ outcome: 'failed', failure: 'changed', failedPhase: 'close', closed: true });
+});
+it('corroborates native ownership first proved by the final close read', async () => {
+  const f = fixture(), win = page.window, doc = win.document;
+  const trigger = doc.querySelector('form button')!;
+  trigger.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Enter' }));
+  let closed = false, reads = 0;
+  doc.addEventListener('keydown', event => { if (event.key === 'Escape') closed = true; });
+  const post = win.postMessage;
+  win.postMessage = (data: any, ...args: any[]) => {
+    if (closed && data?.source === 'clf-picker-ask' && ++reads === 2) {
+      trigger.setAttribute('data-composer-navigation-target', 'reasoning');
+      trigger.setAttribute('data-selected-reasoning-effort', 'medium');
+    }
+    return (post as any).call(win, data, ...args);
+  };
+  expect(await f.api.selectModelSettings('gpt-5-6-thinking', 'high')).toBe(false);
+  expect(reads).toBe(2);
+  expect(trigger.getAttribute('data-clf-picker-route')).toBe(win.location.pathname);
+  expect(f.api.modelSelectionFailure()).toContain('after closing');
+});
 it('accepts unchanged High when its owned native reasoning trigger survives close', async () => {
   const f = fixture(), doc = page.window.document;
   nativeReasoningTrigger();
@@ -410,6 +528,66 @@ it('reads localized nested models and future efforts from account state, exclude
   // Only restore the original High once; discovery never sweeps every power level.
   expect(f.actions.mock.calls.filter(([action]) => action === 'effort')).toHaveLength(1);
 });
+it.each(['busy', 'busy then idle', 'restore fails', 'ownership lost', 'picker replaced'] as const)('abandons interrupted inspection without publishing and cleans up only its owned picker (%s)', async kind => {
+  vi.useFakeTimers();
+  const f = fixture(), doc = page.window.document, failure = vi.fn();
+  const panel = () => doc.querySelector('[data-testid="composer-intelligence-picker-content"]');
+  let inspecting = true, owned = true, interrupted = false;
+  const escape = vi.fn();
+  doc.addEventListener('keydown', event => { if (event.key === 'Escape') escape(); });
+  f.actions.mockImplementation(action => {
+    if (action !== 'version') return;
+    if (interrupted) { if (kind === 'busy then idle') inspecting = true; return; }
+    interrupted = true;
+    // Let the native version change finish, then interrupt the inspection.
+    queueMicrotask(() => {
+      inspecting = false;
+      if (kind === 'restore fails') f.freeze();
+      if (kind === 'ownership lost') owned = false;
+      if (kind === 'picker replaced') {
+        const old = panel()!;
+        old.replaceWith(old.cloneNode(true));
+      }
+    });
+  });
+  const result = f.api.inspectModelSettings(() => inspecting && owned, failure, () => owned);
+  await vi.runAllTimersAsync();
+  expect(await result).toBeNull();
+  expect(interrupted).toBe(true);
+  if (kind === 'ownership lost' || kind === 'picker replaced') {
+    expect(escape).not.toHaveBeenCalled();
+    expect(f.actions.mock.calls).toEqual([['version']]);
+    expect(panel()).not.toBeNull();
+  } else {
+    expect(escape).toHaveBeenCalledTimes(1);
+    expect(panel()).toBeNull();
+    if (kind === 'busy' || kind === 'busy then idle') {
+      expect(f.state.selectedVersionEntry.id).toBe('latest');
+      expect(f.state.currentBucket).toBe(2);
+    } else expect(failure).toHaveBeenCalledWith('restore_failed');
+  }
+});
+it('rejects an inspection whose restored selection changes when the native picker closes', async () => {
+  const f = fixture(), failure = vi.fn();
+  page.window.document.addEventListener('keydown', event => {
+    if (event.key === 'Escape') { f.state.currentBucket = 1; f.state.currentSelection = f.selections[0]![0]!; }
+  });
+  expect(await f.api.inspectModelSettings(() => true, failure)).toBeNull();
+  expect(failure).toHaveBeenCalledWith('restore_failed');
+  expect(page.window.document.querySelector('[data-testid="composer-intelligence-picker-content"]')).toBeNull();
+});
+it.each(['medium', 'missing'] as const)('rejects a restored catalog when closed native reasoning is %s despite unchanged Fiber High', async change => {
+  const f = fixture(), failure = vi.fn(), trigger = nativeReasoningTrigger();
+  page.window.document.addEventListener('keydown', event => {
+    if (event.key !== 'Escape') return;
+    if (change === 'missing') trigger.removeAttribute('data-selected-reasoning-effort');
+    else trigger.setAttribute('data-selected-reasoning-effort', change);
+  });
+  expect(await f.api.inspectModelSettings(() => true, failure)).toBeNull();
+  expect(f.state.currentBucket).toBe(2);
+  expect(failure).toHaveBeenCalledWith('restore_failed');
+  expect(page.window.document.querySelector('[data-testid="composer-intelligence-picker-content"]')).toBeNull();
+});
 it('discovers and selects version rows with the native retirement subtitle, restoring the original power', async () => {
   const f = fixture('Leaving on October 14');
   expect(await f.api.inspectModelSettings()).toHaveLength(2);
@@ -472,6 +650,7 @@ it('finds the metadata-proven picker beside an unrelated visible composer menu',
 it.each(['data-codex-intelligence-trigger', 'data-composer-navigation-target'])('reads the reported %s anchor without requiring the old menu attribute', async attribute => {
   const f = fixture(), doc = page.window.document, trigger = doc.querySelector('button')!;
   trigger.removeAttribute('aria-haspopup'); trigger.setAttribute(attribute, attribute === 'data-composer-navigation-target' ? 'reasoning' : '');
+  if (attribute === 'data-composer-navigation-target') trigger.setAttribute('data-selected-reasoning-effort', 'high');
   expect(await f.api.inspectModelSettings()).toHaveLength(2);
   expect(await f.api.selectModelSettings('future-model', 'ultra')).toBe(true);
   expect(f.api.visibleModelSelection()).toEqual({ model: 'future-model', reasoningEffort: 'ultra' });
@@ -547,7 +726,7 @@ it.each([true, false])('discovers 5.6 Pro outside Latest through the content wor
   const section = contentSource.slice(contentSource.indexOf('  function catalogPageReady('), contentSource.indexOf('  /** Popup commands target this tab'));
   const run = page.window.Function('ask', `
     const alive = true, epoch = 1, conversationId = null;
-    let desktopInputBusy = false, modelCatalogBusy = false, generating = false;
+    let desktopInputBusy = false, modelCatalogBusy = false, generating = false, pendingTools = 0;
     ${section}
     return inspectAppModelCatalog({ nonce: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee', expiresAt: Date.now() + 10000 });
   `);
@@ -819,6 +998,150 @@ it('confirms a picker of exactly 48 versions or lanes and refuses one of 49 (#19
   }
 });
 
+// #2305 (2026-11-27, Windows 11, Pro): ChatGPT moved its older models into an "Older models" submenu. Their
+// versions are still in the page's state but have no row in the version list, so reading one failed, and that one
+// unreadable version made every selection and the whole catalog fail ("a model version could not be read"; the
+// log named "6.1 Sol"). A version that cannot be read is skipped and named; the others still decide.
+const withOlderVersion = () => {
+  const f = fixture();
+  f.versions.push({ id: 'older', displayTextForIntelligence: '6.1 Sol', enabled: true });
+  f.selections.push([]);
+  f.unreachable.add('older');
+  return f;
+};
+it('selects on a readable version when another version has no row in the list (#2305)', async () => {
+  vi.useFakeTimers();
+  const f = withOlderVersion(), reports: unknown[] = [];
+  const result = f.api.selectModelSettings('future-model', 'ultra', () => true, (value: unknown) => reports.push(value));
+  await vi.runAllTimersAsync();
+  expect(await result).toBe(true);
+  expect(f.state.currentSelection).toMatchObject({ modelSlug: 'future-model', thinkingEffort: 'ultra' });
+  expect(modelSelectionDiagnostic.parse(reports.at(-1))).toMatchObject({ outcome: 'confirmed', skippedVersions: ['older'] });
+});
+it('confirms selection but never publishes a partial opportunistic catalog when versions were skipped', async () => {
+  vi.useFakeTimers();
+  const baseline = withOlderVersion();
+  const ordinary = baseline.api.selectModelSettings('future-model', 'ultra');
+  await vi.runAllTimersAsync();
+  expect(await ordinary).toBe(true);
+  const actions = baseline.actions.mock.calls.slice();
+  page.window.close();
+  const f = withOlderVersion(), reports: unknown[] = [], catalog = vi.fn();
+  const result = f.api.selectModelSettings('future-model', 'ultra', () => true, (value: unknown) => reports.push(value), catalog);
+  await vi.runAllTimersAsync();
+  expect(await result).toBe(true);
+  expect(f.state.currentSelection).toMatchObject({ modelSlug: 'future-model', thinkingEffort: 'ultra' });
+  expect(modelSelectionDiagnostic.parse(reports.at(-1))).toMatchObject({ outcome: 'confirmed', skippedVersions: ['older'] });
+  expect(f.actions.mock.calls).toEqual(actions);
+  expect(catalog).not.toHaveBeenCalled();
+});
+it('refuses, rather than substitutes, an effort the readable versions lack while a version could not be read (#2305)', async () => {
+  vi.useFakeTimers();
+  const f = withOlderVersion(), reports: unknown[] = [];
+  const result = f.api.selectModelSettings('future-model', 'high', () => true, (value: unknown) => reports.push(value));
+  await vi.runAllTimersAsync();
+  expect(await result).toBe(false);
+  expect(modelSelectionDiagnostic.parse(reports.at(-1))).toMatchObject({ outcome: 'failed', failure: 'unreadable', failedPhase: 'enumerate-version', failedVersion: 'older' });
+  expect(f.state.currentSelection).toMatchObject({ modelSlug: 'gpt-5-6-thinking' });
+});
+it('says a model may be in the version it could not read, not that the account lacks it (#2305)', async () => {
+  vi.useFakeTimers();
+  const f = withOlderVersion(), reports: unknown[] = [];
+  const result = f.api.selectModelSettings('missing-model', 'high', () => true, (value: unknown) => reports.push(value));
+  await vi.runAllTimersAsync();
+  expect(await result).toBe(false);
+  expect(modelSelectionDiagnostic.parse(reports.at(-1))).toMatchObject({ failure: 'unreadable', failedVersion: 'older' });
+});
+it('discovers the models of the readable versions and names the version it skipped (#2305)', async () => {
+  vi.useFakeTimers();
+  const f = withOlderVersion(), failures: string[] = [];
+  const result = f.api.inspectModelSettings(() => true, (reason: string) => failures.push(reason));
+  await vi.runAllTimersAsync();
+  expect(await result).toEqual([
+    { id: 'gpt-5-6-thinking', label: 'GPT-5.6 Sol', efforts: ['medium', 'high'], aliases: ['gpt-5-6-thinking'] },
+    { id: 'future-model', label: 'Neues Modell', efforts: ['low', 'ultra'], aliases: ['future-model'] }
+  ]);
+  expect(failures).toEqual(['versions_skipped']);
+  expect(f.state.selectedVersionEntry.id).toBe('latest'); expect(f.state.currentBucket).toBe(2);
+});
+it('keeps the current version\'s models when every other version has no row (#2305)', async () => {
+  vi.useFakeTimers();
+  const f = fixture(), failures: string[] = [];
+  f.unreachable.add('future');
+  const result = f.api.inspectModelSettings(() => true, (reason: string) => failures.push(reason));
+  await vi.runAllTimersAsync();
+  expect(await result).toEqual([{ id: 'gpt-5-6-thinking', label: 'GPT-5.6 Sol', efforts: ['medium', 'high'], aliases: ['gpt-5-6-thinking'] }]);
+  expect(failures).toEqual(['versions_skipped']);
+});
+it('never leaves the picker on another version when the current version has no row to return to (#2305)', async () => {
+  vi.useFakeTimers();
+  const f = fixture(), failures: string[] = [];
+  f.unreachable.add('latest');
+  const result = f.api.inspectModelSettings(() => true, (reason: string) => failures.push(reason));
+  await vi.runAllTimersAsync();
+  expect(await result).toEqual([{ id: 'gpt-5-6-thinking', label: 'GPT-5.6 Sol', efforts: ['medium', 'high'], aliases: ['gpt-5-6-thinking'] }]);
+  expect(failures).toEqual(['versions_skipped']);
+  expect(f.state.selectedVersionEntry.id).toBe('latest'); expect(f.state.currentBucket).toBe(2);
+});
+it('does not leave a current version whose only row is disabled, since that row cannot be used to return (#2305)', async () => {
+  vi.useFakeTimers();
+  const f = fixture(), failures: string[] = [];
+  f.disabled.add('latest');
+  const result = f.api.inspectModelSettings(() => true, (reason: string) => failures.push(reason));
+  await vi.runAllTimersAsync();
+  expect(await result).toEqual([{ id: 'gpt-5-6-thinking', label: 'GPT-5.6 Sol', efforts: ['medium', 'high'], aliases: ['gpt-5-6-thinking'] }]);
+  expect(failures).toEqual(['versions_skipped']);
+  expect(f.state.selectedVersionEntry.id).toBe('latest'); expect(f.state.currentBucket).toBe(2);
+});
+
+// Selection must not move the picker off the opening version unless that version's row can bring it back (Haz and
+// CodeRabbit on #2307): with no way back, a request that fails after leaving could not restore the chat's model.
+it.each(['unreachable', 'disabled'] as const)('does not leave an opening version whose row cannot bring the picker back, and refuses a model that is elsewhere (%s) (#2305)', async kind => {
+  vi.useFakeTimers();
+  const f = fixture(), reports: unknown[] = [];
+  f[kind].add('latest');
+  const result = f.api.selectModelSettings('future-model', 'ultra', () => true, (value: unknown) => reports.push(value));
+  await vi.runAllTimersAsync();
+  expect(await result).toBe(false);
+  expect(f.actions).not.toHaveBeenCalledWith('version');
+  expect(f.state.selectedVersionEntry.id).toBe('latest'); expect(f.state.currentBucket).toBe(2);
+  expect(modelSelectionDiagnostic.parse(reports.at(-1))).toMatchObject({ outcome: 'failed', failure: 'unreadable', restore: 'confirmed' });
+});
+it.each(['unreachable', 'disabled'] as const)('still selects an effort of the opening version when its own row cannot be used (%s) (#2305)', async kind => {
+  vi.useFakeTimers();
+  const f = fixture();
+  f[kind].add('latest');
+  const result = f.api.selectModelSettings('gpt-5-6-thinking', 'medium');
+  await vi.runAllTimersAsync();
+  expect(await result).toBe(true);
+  expect(f.actions).not.toHaveBeenCalledWith('version');
+  expect(f.state.selectedVersionEntry.id).toBe('latest');
+  expect(f.state.currentSelection).toMatchObject({ modelSlug: 'gpt-5-6-thinking', thinkingEffort: 'standard' });
+});
+
+// CodeRabbit on #2307: a model-only request reads the opening version too, and an alias never stands in for an
+// exact match that an unreadable version may hold.
+it('selects an exact model-only request on the opening version without opening the list when its row is missing (#2305)', async () => {
+  vi.useFakeTimers();
+  const f = fixture();
+  (f.selections[0]![2] as any).availability = { status: 'available' };
+  f.unreachable.add('latest');
+  const result = f.api.selectModelSettings('gpt-6-pro', null);
+  await vi.runAllTimersAsync();
+  expect(await result).toBe(true);
+  expect(f.actions).not.toHaveBeenCalledWith('version');
+  expect(f.state.currentSelection).toMatchObject({ modelSlug: 'gpt-6-pro' });
+});
+it('refuses a display-name match as unreadable while a version that may hold the exact model could not be read (#2305)', async () => {
+  vi.useFakeTimers();
+  const f = withOlderVersion(), reports: unknown[] = [];
+  const result = f.api.selectModelSettings('GPT-5.6 Sol', 'medium', () => true, (value: unknown) => reports.push(value));
+  await vi.runAllTimersAsync();
+  expect(await result).toBe(false);
+  expect(modelSelectionDiagnostic.parse(reports.at(-1))).toMatchObject({ failure: 'unreadable', failedVersion: 'older' });
+  expect(f.state.currentSelection).toMatchObject({ modelSlug: 'gpt-5-6-thinking', thinkingEffort: 'extended' });
+});
+
 // #2085: diagnostic callbacks observe the real selector, including early returns and cleanup.
 it('reports the failed selection phase and exact restoration without leaking provider props', async () => {
   const f = fixture(), reports: unknown[] = [];
@@ -849,7 +1172,8 @@ it('retains the failing version separately from subsequent restore and close pha
   const result = f.api.selectModelSettings('future-model', 'ultra', () => true, (value: unknown) => reports.push(value));
   await vi.runAllTimersAsync(); expect(await result).toBe(false);
   expect(modelSelectionDiagnostic.parse(reports.at(-1))).toMatchObject({ failedPhase: 'enumerate-version',
-    failedVersion: 'future', phase: 'close', restore: 'failed', closed: true });
+    failedVersion: 'future', phase: 'close', restore: 'confirmed', closed: true });
+  // A picker that never left the opening version is already home, so there is nothing to restore (#2305).
 });
 it('distinguishes a slider failure from failed restoration and preserves the last observed pair', async () => {
   vi.useFakeTimers();
@@ -1039,6 +1363,48 @@ it.each([false, true])('uses bounded fallback with unreadable pre-Enter Fiber st
   const diagnostic = modelSelectionDiagnostic.parse(reports.at(-1));
   expect(diagnostic.outcome).toBe(hydrates ? 'confirmed' : 'failed');
   if (!hydrates) expect(diagnostic).toMatchObject({ failure: 'unreadable', failedPhase: 'read' });
+});
+
+// #2298: a native Enter that moves the effort without mounting the menu was refused as drift even when it moved
+// the effort to exactly the one asked for, so a wake or a worker start reported an unconfirmed picker while the
+// page already showed the request.
+it('accepts a native Enter that moves the effort to the requested one without opening the menu', async () => {
+  vi.useFakeTimers();
+  const f = fixture(), doc = page.window.document, trigger = nativeReasoningTrigger();
+  trigger.setAttribute('data-selected-reasoning-effort', 'medium');
+  f.state.currentBucket = 1; f.state.currentSelection = f.selections[0]![0]!;
+  const clicks = vi.fn(); trigger.addEventListener('click', clicks);
+  doc.addEventListener('keydown', event => {
+    if (event.key !== 'Enter' || event.target !== trigger) return;
+    event.stopImmediatePropagation();
+    trigger.setAttribute('data-selected-reasoning-effort', 'high');
+    f.state.currentBucket = 2; f.state.currentSelection = f.selections[0]![1]!;
+  }, true);
+  const reports: unknown[] = [];
+  const result = f.api.selectModelSettings('gpt-5-6-thinking', 'high', () => true, (value: unknown) => reports.push(value));
+  await vi.runAllTimersAsync();
+  expect(await result).toBe(true);
+  expect(clicks).not.toHaveBeenCalled();
+  expect(modelSelectionDiagnostic.parse(reports.at(-1))).toMatchObject({ outcome: 'confirmed', selected: { model: 'gpt-5-6-thinking', effort: 'high' } });
+  expect(doc.querySelector('[data-testid="composer-intelligence-picker-content"]')).toBeNull();
+});
+
+it('still refuses a native Enter that moves the effort while the requested model is another one', async () => {
+  vi.useFakeTimers();
+  const f = fixture(), doc = page.window.document, trigger = nativeReasoningTrigger();
+  const clicks = vi.fn(); trigger.addEventListener('click', clicks);
+  doc.addEventListener('keydown', event => {
+    if (event.key !== 'Enter' || event.target !== trigger) return;
+    event.stopImmediatePropagation();
+    trigger.setAttribute('data-selected-reasoning-effort', 'medium');
+    f.state.currentBucket = 1; f.state.currentSelection = f.selections[0]![0]!;
+  }, true);
+  const reports: unknown[] = [];
+  const result = f.api.selectModelSettings('future-model', 'low', () => true, (value: unknown) => reports.push(value));
+  await vi.runAllTimersAsync();
+  expect(await result).toBe(false);
+  expect(clicks).not.toHaveBeenCalled();
+  expect(modelSelectionDiagnostic.parse(reports.at(-1))).toMatchObject({ outcome: 'failed', failedPhase: 'open', failure: 'changed' });
 });
 
 it('refuses click when previously absent native effort appears after Enter without a portal', async () => {
