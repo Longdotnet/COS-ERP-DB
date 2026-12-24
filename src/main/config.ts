@@ -112,7 +112,8 @@ const DEFAULT_SESSIONS: SessionSettings = {
   // produce: the red line would move the first time anyone opened the panel and saved.
   limitTokens: Math.round((DEFAULT_CONTEXT_WINDOW * 4) / 3),
   storageLimitGiB: DEFAULT_RECORDING_STORAGE_GIB,
-  checkWebChatTitles: false
+  checkWebChatTitles: false,
+  renameWebChatTitles: false
 };
 
 /**
@@ -296,7 +297,7 @@ const capabilitiesSchema = z
  * honour in front of the model.
  */
 export const MAX_MCP_INSTRUCTIONS_CHARS = 4000;
-const DEFAULT_MCP = { instructions: '', persistentUrls: false, suppressUnattributedNotices: false } as const;
+const DEFAULT_MCP = { instructions: '', persistentUrls: false, suppressUnattributedNotices: false, browserToolsEnabled: true } as const;
 /** Off for fresh installs and for every config written before the switches existed. */
 const DEFAULT_CONTROL_API = { enabled: false, allowActions: false } as const;
 /** Off for fresh installs and for every config written before the switch existed. */
@@ -433,6 +434,7 @@ const configSchema = z.object({
     autoSelectSkills: z.boolean().optional().default(false),
     tabsToKeepOpen: z.number().int().min(1).max(50).optional(),
     minimizeToTray: z.boolean(),
+    showTrayIcon: z.boolean().optional().default(true).catch(true),
     autoConnect: z.boolean(),
     startAtLogin: z.boolean().optional().default(false),
     turnNotifications: z.boolean().optional().default(true),
@@ -440,6 +442,11 @@ const configSchema = z.object({
     sounds: z.boolean().optional().default(false),
     // #1402: a fresh turn after this many minutes of one (0 = off). A malformed value keeps the default.
     rotateTurnMinutes: z.number().int().min(0).max(120).optional().default(30).catch(30),
+    // #2303: close the page of a chat idle this many minutes (0 = off, the default). A malformed value is off.
+    idlePageCloseMinutes: z.number().int().min(0).max(1440).optional().default(0).catch(() => {
+      logWarn('config: the saved ui.idlePageCloseMinutes was damaged or out of range; the idle page closer stays off until a time is chosen again');
+      return 0;
+    }),
     // On by default since 2.1.49 (user decision 2026-10-31); see adoptStopFallback for earlier configs.
     rotateStopFallback: z.boolean().optional().default(true).catch(true),
     /** Set once the default-on stop fallback was applied to this config (adoptStopFallback). */
@@ -447,6 +454,8 @@ const configSchema = z.object({
     rotateStopFallbackAdopted: z.boolean().optional().catch(true),
     // Reading Codex's and Claude Code's own logs for the Usage page (#482). Missing means on.
     localAppUsage: z.boolean().optional().default(true),
+    // The composer's usage chip (opt-in): off unless true.
+    composerUsageChip: z.boolean().optional().default(false),
     keepAwake: z.boolean().optional().default(true),
     keepScreenAwake: z.boolean().optional().default(false),
     privacyScreenshots: z.boolean().optional().default(false),
@@ -501,6 +510,7 @@ const configSchema = z.object({
         .default(DEFAULT_SESSIONS.advisoryTokens),
       limitTokens: z.number().int().min(10_000).max(4_000_000).optional().default(DEFAULT_SESSIONS.limitTokens),
       storageLimitGiB: recordingStorageLimit.catch(DEFAULT_RECORDING_STORAGE_GIB),
+      renameWebChatTitles: z.boolean().default(false).catch(false),
       checkWebChatTitles: z.boolean().default(false).catch(() => {
         logWarn('config: repaired invalid Web title check setting (defaulted to off)');
         return false;
@@ -511,7 +521,7 @@ const configSchema = z.object({
     // extension/config writers and direct updateConfig callers at one boundary.
     .transform((sessions) => ({ ...sessions, record: true, retainDays: 0 }))
     .optional()
-    .default({ ...DEFAULT_SESSIONS, storageLimitGiB: DEFAULT_RECORDING_STORAGE_GIB, checkWebChatTitles: false }),
+    .default({ ...DEFAULT_SESSIONS, storageLimitGiB: DEFAULT_RECORDING_STORAGE_GIB, checkWebChatTitles: false, renameWebChatTitles: false }),
   compaction: z
     .object({
       auto: z.boolean().optional().default(DEFAULT_COMPACTION.auto),
@@ -661,7 +671,8 @@ const configSchema = z.object({
         .catch(DEFAULT_MCP.instructions),
       // Opt-in only: a malformed value repairs to off, the rotating default.
       persistentUrls: z.boolean().optional().default(false).catch(false),
-      suppressUnattributedNotices: z.boolean().optional().default(false).catch(false)
+      suppressUnattributedNotices: z.boolean().optional().default(false).catch(false),
+      browserToolsEnabled: z.boolean().optional().default(true).catch(true)
     })
     .optional()
     .default({ ...DEFAULT_MCP })
@@ -712,7 +723,7 @@ export function defaultConfig(platform: NodeJS.Platform = process.platform, rele
     // Fresh installs refresh changed connector tools on their own: a permission chosen in Setup
     // changes the tool list, and nothing else tells a new user to refresh the plugin in ChatGPT.
     // Older configs keep the schema default (off).
-    ui: { minimizeToTray: true, autoConnect: false, startAtLogin: false, keepAwake: true, keepScreenAwake: false, cosBrowserMinimize: 'taskbar', turnNotifications: true, sounds: false, rotateTurnMinutes: 30, rotateStopFallback: true, rotateStopFallbackAdopted: true, localAppUsage: true, privacyScreenshots: false, secretsShield: true, theme: 'dark', autoRefreshPlugins: true, autoSelectSkills: false, backgroundChats: true, backgroundPlacement: 'window', followUp: 'steer', enterSends: true, browserBridgePort: 'auto', autoContinue: true, followOutput: true, mentionCore: true, mentionPlugins: false, linuxDesktopEnabled: false,
+    ui: { minimizeToTray: true, showTrayIcon: true, autoConnect: false, startAtLogin: false, keepAwake: true, keepScreenAwake: false, cosBrowserMinimize: 'taskbar', turnNotifications: true, sounds: false, rotateTurnMinutes: 30, idlePageCloseMinutes: 0, rotateStopFallback: true, rotateStopFallbackAdopted: true, localAppUsage: true, composerUsageChip: false, privacyScreenshots: false, secretsShield: true, theme: 'dark', autoRefreshPlugins: true, autoSelectSkills: false, backgroundChats: true, backgroundPlacement: 'window', followUp: 'steer', enterSends: true, browserBridgePort: 'auto', autoContinue: true, followOutput: true, mentionCore: true, mentionPlugins: false, linuxDesktopEnabled: false,
       // The built-in browser is opt-in: Chrome with the companion stays the default for new and
       // existing installs alike, and the built-in one runs only once someone chooses it.
       chatBrowser: 'chrome' },
@@ -775,6 +786,20 @@ function adoptCurrentGoalPrompt(config: Config): Config {
 
 let configPath = '';
 let current: Config = defaultConfig();
+const desktopPermissionEpochs = { screen: 0, control: 0, clipboardWrite: 0 };
+
+/** Process-local revocation fence for pending observations. Never persisted. */
+export function getDesktopPermissionEpoch(capability: keyof typeof desktopPermissionEpochs): number {
+  return desktopPermissionEpochs[capability];
+}
+
+function publishConfig(next: Config): void {
+  const before = effectiveCapabilities(current), after = effectiveCapabilities(next);
+  for (const capability of ['screen', 'control', 'clipboardWrite'] as const) {
+    if (before[capability] && !after[capability]) desktopPermissionEpochs[capability]++;
+  }
+  current = next;
+}
 // This run started from conservativeRecoveryConfig. Setup says so beside its access choice, because
 // read-only with no reason given reads as a broken app. Lasts until read-only is switched off.
 let recovered = false;
@@ -853,10 +878,10 @@ export async function loadConfig(): Promise<Config> {
     if (!parsed.success) {
       logError('Settings file was invalid and has been reset to defaults');
       await keepUnreadable(raw);
-      current = conservativeRecoveryConfig();
+      publishConfig(conservativeRecoveryConfig());
       recovered = true;
     } else {
-      current = adoptStopFallback(adoptCurrentGoalPrompt(adoptWiderWindow(adoptAutoCompaction(recalibrateTokens(parsed.data)))));
+      publishConfig(adoptStopFallback(adoptCurrentGoalPrompt(adoptWiderWindow(adoptAutoCompaction(recalibrateTokens(parsed.data))))));
       // Duplicate root names would make a virtual path ambiguous.
       const seen = new Set<string>();
       current.roots = current.roots.filter((r) => {
@@ -870,11 +895,11 @@ export async function loadConfig(): Promise<Config> {
     if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
       logError(`Could not read settings: ${(err as Error).message}`);
       if (raw !== null) await keepUnreadable(raw);
-      current = conservativeRecoveryConfig();
+      publishConfig(conservativeRecoveryConfig());
       recovered = true;
     } else {
       // A fresh install has nothing new to show: it records its own version before anything can.
-      current = { ...defaultConfig(), ui: { ...defaultConfig().ui, lastSeenVersion: APP_VERSION } };
+      publishConfig({ ...defaultConfig(), ui: { ...defaultConfig().ui, lastSeenVersion: APP_VERSION } });
     }
   }
   return current;
@@ -985,7 +1010,7 @@ async function persistConfig(parsed: Config): Promise<Config> {
   await fs.rename(tmp, configPath);
   // Only publish the new in-memory state after the durable write succeeded. A disk
   // error must not leave the UI believing settings were saved when they were not.
-  current = parsed;
+  publishConfig(parsed);
   if (!parsed.readOnly) recovered = false;
   return current;
 }

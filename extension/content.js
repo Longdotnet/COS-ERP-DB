@@ -413,6 +413,8 @@
   const seenErrors = new WeakMap();
   /** The generation an error node was first seen in, so an old banner cannot fail a later turn. */
   const errorFirstSeen = new WeakMap();
+  /** The navigation epoch in which each standing notice card was first seen (#2284). */
+  const noticeSeenInEpoch = new WeakMap();
   /** The last label sent for each identified ChatGPT-native tool row of this generation. */
   const pageToolsReported = new Map();
   /** The last round outline sent for each local turn, newest last (`turnTraceOf`). */
@@ -1292,6 +1294,8 @@
   let pendingObjectiveSend = null;
   /** Set while a specific goal is being saved or its opening message written. */
   let objectiveBusy = false;
+  let objectiveStopTask = null;
+  let objectiveSaveOwner = null;
   /** The last specific-goal failure, in the app's words, until the next attempt replaces it. */
   let objectiveError = '';
   /**
@@ -2099,6 +2103,8 @@
     pendingObjectiveMode = 'goal';
     pendingObjectiveSend = null;
     objectiveBusy = false;
+    objectiveStopTask = null;
+    objectiveSaveOwner = null;
     objectiveError = '';
     removeStagePanel();
     generating = false;
@@ -2495,6 +2501,12 @@
   }
 
   /**
+   * Outcomes that rest on nothing but the maximum-length notice (#2284). They are not
+   * generation-owned failures, so an answer that shows up before the turn settles replaces them.
+   */
+  const noticeOnlyOutcomes = new WeakSet();
+
+  /**
    * Why a turn stopped.
    *
    * Deliberately conservative. "The model hit its output limit" is a claim this page
@@ -2521,6 +2533,21 @@
       const failure = failures.find(error => error.reason !== 'thinking_failed') || failures[0];
       return { outcome: 'failed', detail: failure.text,
         ...(failure.reason === 'thinking_failed' ? { reason: 'thinking_failed' } : {}) };
+    }
+    // A question sent into a conversation ChatGPT has closed at its maximum length is never
+    // answered (#2284). The notice is a standing card: it was on the page before this send, so it
+    // is not this generation's by first sight (above), and nothing else ends the turn. With no
+    // answer text, no native final and no running Stop, the card is the reason the turn ended.
+    // A card left mounted by the chat before is not this chat's (it is bound to the epoch it was
+    // first seen in), and a running or approval-held generation is not over, so a steering message
+    // sent into it is not failed by a card.
+    const fullNotice = nativeFinal || Boolean(fiberTurnFor(turn)?.endMessageId) || answerText(turn).length > 0 || CLF_DOM.generating() || CLF_DOM.approvalWaiting() ? null :
+      CLF_DOM.errors().find((error) => error.fullConversation === true && !isStale(error.node) &&
+        noticeSeenInEpoch.get(error.node) === epoch);
+    if (fullNotice) {
+      const outcome = { outcome: 'failed', detail: fullNotice.text };
+      noticeOnlyOutcomes.add(outcome);
+      return outcome;
     }
     if (turn && CLF_DOM.interrupted(turn)) {
       return {
@@ -2920,6 +2947,8 @@
         void ask({ type: 'closed', conversationId });
         retireVisible(turnsNow());
         epoch++;
+        // What the model picker showed on the old page says nothing about this one (the drift canary).
+        try { CLF_DOM.resetPickerWatch?.(); } catch { /* diagnostics only */ }
         conversationId = id;
         // The worker identity belongs to the conversation the bootstrap created, not to this
         // tab. On 2026-09-02 the user pressed New chat in worker-3's tab and typed their own
@@ -3009,9 +3038,9 @@
             const stored = reply.data && typeof reply.data.objective === 'string' ? reply.data.objective : carried;
             const switched =
               reply.data && typeof reply.data.mode === 'string' && typeof reply.data.enabled === 'boolean'
-                ? { enabled: reply.data.enabled, mode: reply.data.mode, own: true }
+                ? { enabled: reply.data.enabled, configuredEnabled: reply.data.enabled, mode: reply.data.mode, own: true }
                 : null;
-            goalConfig = { ...(goalConfig || {}), ...(switched || {}), objective: stored };
+            goalConfig = { ...(goalConfig || {}), ...(switched || {}), objective: stored, objectiveSavePending: false };
           } else {
             objectiveError = replyError(reply) || t('content_goal_save_failed', 'the goal could not be saved to this chat');
           }
@@ -3109,9 +3138,10 @@
       const nextQuestion = unwitnessedGeneration ? observedTurns.findIndex(turn =>
         turn.role === 'user' && CLF_DOM.messagesIn(turn).some(message => message.id === newUserMessage)) : -1;
       const closingTurns = unwitnessedGeneration ? observedTurns.slice(0, Math.max(0, nextQuestion)) : observedTurns;
-      const ended = quietTurn || generationTurn(closingTurns);
+      const noticeOnlyQuiet = Boolean(quietOutcome && noticeOnlyOutcomes.has(quietOutcome));
+      const ended = noticeOnlyQuiet ? generationTurn(closingTurns) || quietTurn : quietTurn || generationTurn(closingTurns);
       const fresh = endOutcome(ended);
-      const result = quietOutcome && quietOutcome.outcome !== 'unknown' ? quietOutcome : fresh;
+      const result = quietOutcome && quietOutcome.outcome !== 'unknown' && !noticeOnlyOutcomes.has(quietOutcome) ? quietOutcome : fresh;
       const endedFinal = ended && fiberTurnFor(ended)?.endMessageId;
       const endedTerminal = Boolean(endedFinal && !settledFinals.has(endedFinal) && !approvalHolding());
       if (endedTerminal) {
@@ -3236,6 +3266,7 @@
     const visibleErrors = CLF_DOM.errors();
     for (const error of visibleErrors) {
       if (!errorFirstSeen.has(error.node)) errorFirstSeen.set(error.node, turnId);
+      if (error.fullConversation === true && !noticeSeenInEpoch.has(error.node)) noticeSeenInEpoch.set(error.node, epoch);
     }
 
     const turn = generating ? generationTurn(observedTurns) : currentAssistantTurn(observedTurns);
@@ -3361,6 +3392,19 @@
         quietTurn = turn || null;
         quietOutcome = endOutcome(turn);
       }
+      // The full-conversation notice was only the best reading of a turn with no answer. Read again.
+      // Read the turn this generation owns now: an answer can land in a sibling section of the same
+      // page turn that the section captured at the first quiet observation does not hold.
+      if (quietOutcome && noticeOnlyOutcomes.has(quietOutcome)) {
+        const current = turn || quietTurn;
+        const reread = endOutcome(current);
+        if (!noticeOnlyOutcomes.has(reread)) {
+          quietOutcome = reread;
+          quietTurn = current;
+        }
+      }
+      // Read after the reread above, so a notice-only failure computed from the old section cannot
+      // be restored over an answer that has just landed.
       const freshOutcome = endOutcome(quietTurn || turn);
       // An error discovered after an earlier quiet/unknown observation starts its
       // own grace. All subsequent real progress uses the existing lastChangeAt.
@@ -7409,7 +7453,7 @@
     const card = CLF_DOM.approvalCard();
     if (!card) return null;
     if (!approvalCardIds.has(card.node)) approvalCardIds.set(card.node, crypto.randomUUID());
-    return { id: approvalCardIds.get(card.node), lines: card.lines, allow: card.allow, node: card.node };
+    return { id: approvalCardIds.get(card.node), lines: card.lines, allow: card.allow, more: card.more === true, node: card.node };
   }
   function answerApproval(answer) {
     if (!answer || typeof answer.token !== 'string' || approvalTokensDone.has(answer.token)) return;
@@ -7450,7 +7494,7 @@
         // ChatGPT's own approval card: the turn waits for a person, so the app tells them and
         // shows its words, and an answer given in the app comes back on this same feed.
         approval: Boolean(approvalCard),
-        ...(approvalCard ? { approvalCard: { id: approvalCard.id, lines: approvalCard.lines, allow: approvalCard.allow } } : {}),
+        ...(approvalCard ? { approvalCard: { id: approvalCard.id, lines: approvalCard.lines, allow: approvalCard.allow, more: approvalCard.more } } : {}),
         ...(sentResult ? { approvalResult: sentResult } : {})
       });
       if (sentResult && reply && reply.ok === true && approvalResult === sentResult) approvalResult = null;
@@ -7760,6 +7804,14 @@
           action: 'cancel'
         };
       }
+      if (job.stage === 'retrying') {
+        return {
+          mode: 'waiting',
+          label: t('content_waiting', 'Waiting…'),
+          hint: retryingNote(job),
+          action: 'cancel'
+        };
+      }
       if (job.stage === 'waiting-for-browser') {
         return {
           mode: 'waiting',
@@ -7894,8 +7946,8 @@
     // One setting, one control. The app sends the mode beside `enabled`, so there is a single
     // value to read and the slider can only ever be in one of its three positions.
     const mode = goal && goal.mode === 'loop' ? 'loop' : 'goal';
-    const goalOn = Boolean(goal && (goal.configuredEnabled ?? goal.enabled)) && mode === 'goal';
-    const loopOn = Boolean(goal && (goal.configuredEnabled ?? goal.enabled)) && mode === 'loop';
+    const goalOn = Boolean(goal && !goal.objectiveSavePending && (goal.configuredEnabled ?? goal.enabled)) && mode === 'goal';
+    const loopOn = Boolean(goal && !goal.objectiveSavePending && (goal.configuredEnabled ?? goal.enabled)) && mode === 'loop';
     // Whether this chat has moved its own switch, which is what tells an Off somebody chose
     // here from an Off inherited from the app-wide setting. Only the second lets a saved goal
     // speak for the chat — see goalArmedFor() in src/main/goal.ts, which this mirrors.
@@ -7909,14 +7961,15 @@
       : '';
     // Is anything driving this chat at all? A saved goal is enough on its own, but only for a
     // chat that has never moved its own switch — the same rule the app applies.
-    const armed = own ? goalOn || loopOn : goalOn || loopOn || Boolean(objective);
+    const armed = goal?.objectiveSavePending !== true && (own ? goalOn || loopOn : goalOn || loopOn || Boolean(objective));
     const running = armed && hasKey && !blocked;
     // Which instruction would actually drive this chat, which is not the same question as
     // which switch is on. A chat that runs only because it carries a goal, with the standing
     // switch off, is driven as a Goal and may therefore stop. This mirrors goalDrivingMode()
     // in src/main/goal.ts exactly, and it is what the task editor below is labelled from — a
     // sheet that named the mode differently from the app would be worse than naming none.
-    const driving = loopOn ? 'loop' : 'goal';
+    const retrySave = !fresh && !blocked && goal?.objectiveSavePending === true;
+    const driving = retrySave ? mode : loopOn ? 'loop' : 'goal';
     // The slider's position: the one word for everything above. Off is a real position and not
     // merely "neither switch", which is why `armed` and not `enabled` decides it.
     const position = blocked ? 'off' : !armed ? 'off' : loopOn ? 'loop' : 'goal';
@@ -8065,7 +8118,7 @@
          * open editor is the one way a save could otherwise reach past an Off and switch the
          * chat back on behind the slider that had just turned it off.
          */
-        savable: fresh || position !== 'off',
+        savable: fresh || position !== 'off' || retrySave,
         /** Shown instead of the links once a goal exists, so it can be read without opening it. */
         summary: objective ? clampLine(objective, 120) : '',
         /** The mode this chat is being driven in right now, so the editor saves into it. */
@@ -8101,9 +8154,9 @@
                   : t('content_task_add', 'add task'),
                 // Off is not a mode this task could be saved into, so it is not offered as one.
                 // Picking Goal or Loop first is the same order the slider reads in.
-                disabled: position === 'off',
+                disabled: position === 'off' && !retrySave,
                 hint:
-                  position === 'off'
+                  position === 'off' && !retrySave
                     ? t('content_task_pick_mode_first', 'Pick Goal or Loop above first — Off writes nothing.')
                     : objective
                       ? t(
@@ -8612,6 +8665,8 @@
     ) {
       return;
     }
+    const forId = conversationId, forEpoch = epoch;
+    const current = () => alive && epoch === forEpoch && conversationId === forId;
     menuBusy = true;
     renderMenu();
     try {
@@ -8619,8 +8674,8 @@
         type: 'settings_set',
         ...(conversationId ? { conversationId } : {}),
         [key]: on
-      });
-      if (reply && reply.ok === true && reply.data) {
+      }, current);
+      if (current() && reply && reply.ok === true && reply.data) {
         context = readContext(reply.data.context) || context;
         if (reply.data.goal) goalConfig = { ...(goalConfig || {}), ...reply.data.goal };
       }
@@ -8642,10 +8697,13 @@
    * makes Off mean off here rather than deferring to the task still saved beside it.
    */
   async function setMode(next, now) {
-    if (menuBusy || next === now) return;
+    const stoppingPending = next === 'off' && (objectiveBusy || goalConfig?.objectiveSavePending === true);
+    if (menuBusy || (next === now && !stoppingPending)) return;
     if (next === 'goal') return void setSetting('goal', true);
     if (next === 'loop') return void setSetting('loop', true);
-    return void setSetting(now === 'loop' ? 'loop' : 'goal', false);
+    const stop = setSetting(now === 'loop' ? 'loop' : 'goal', false);
+    if (stoppingPending && objectiveBusy) objectiveStopTask = stop;
+    return void stop;
   }
 
   function menuView() {
@@ -8722,9 +8780,13 @@
    */
   async function saveObjective(text, mode) {
     if (objectiveBusy) return;
+    const saveEpoch = epoch;
     const which = mode === 'loop' ? 'loop' : 'goal';
     const goal = String(text || '').trim();
+    const owner = {};
+    objectiveSaveOwner = owner;
     objectiveBusy = true;
+    objectiveStopTask = null;
     objectiveError = '';
     renderMenu();
     try {
@@ -8748,21 +8810,41 @@
         await openWithObjective(goal, which);
         return;
       }
-      const reply = await ask({ type: 'goal_objective', conversationId: where.id, text: goal, mode: which });
+      const current = () => alive && objectiveSaveOwner === owner && epoch === saveEpoch &&
+        conversationId === where.id && CLF_DOM.conversationId() === where.id;
+      const reply = await ask({ type: 'goal_objective', conversationId: where.id, text: goal, mode: which }, current);
+      if (!current()) return;
       if (!reply || reply.ok !== true) {
         objectiveError = replyError(reply) || t('content_app_did_not_answer_lower', 'the app did not answer');
+        expediteActivityPull(); // repaint the accepted mode after a failed/superseded save
         return;
       }
       const stored = reply.data && typeof reply.data.objective === 'string' ? reply.data.objective : goal;
+      if (!objectiveStopTask && goalConfig?.objectiveSavePending) {
+        await pullActivity();
+        if (!current() || (!objectiveStopTask && (goalConfig?.objectiveSavePending || goalConfig?.objective !== stored ||
+            goalConfig?.mode !== reply.data?.mode || (goalConfig?.configuredEnabled ?? goalConfig?.enabled) !== reply.data?.enabled))) {
+          expediteActivityPull();
+          return;
+        }
+      }
+      if (objectiveStopTask) {
+        // A first Off could reach the app before this Save began; reassert only within this visit.
+        await objectiveStopTask;
+        if (!current()) return;
+        await ask({ type: 'settings_set', conversationId: where.id, [which]: false }, current);
+        expediteActivityPull();
+        return;
+      }
       // The switch the app just pinned, taken from its answer rather than assumed from the
       // button: what the sheet draws is what was actually written down.
       // Pinning the mode is this chat answering for itself, so the sheet stops reading the saved
       // task as the thing that speaks for it — which is what makes a clear here land on Off.
       const switched =
         reply.data && typeof reply.data.mode === 'string' && typeof reply.data.enabled === 'boolean'
-          ? { enabled: reply.data.enabled, mode: reply.data.mode, own: true }
+          ? { enabled: reply.data.enabled, configuredEnabled: reply.data.enabled, mode: reply.data.mode, own: true }
           : null;
-      goalConfig = { ...(goalConfig || {}), ...(switched || {}), objective: stored };
+      goalConfig = { ...(goalConfig || {}), ...(switched || {}), objective: stored, objectiveSavePending: false };
       menuEditing = false;
       menuDraft = '';
       if (!stored) return;
@@ -8786,10 +8868,15 @@
         }
       }
     } finally {
-      objectiveBusy = false;
-      renderMenu();
-      renderControl();
-      injectStage();
+      if (objectiveSaveOwner === owner) {
+        objectiveSaveOwner = null;
+        objectiveBusy = false;
+        if (alive && epoch === saveEpoch) {
+          renderMenu();
+          renderControl();
+          injectStage();
+        }
+      }
     }
   }
 
@@ -9512,13 +9599,24 @@
     return { state: 'waiting', detail: '' };
   }
 
+  /** Why a saved handoff waits instead of opening, and when the app tries again (stage `retrying`). */
+  function retryingNote(job) {
+    const at = Number.isFinite(job.nextTryAt) ? new Date(job.nextTryAt) : null;
+    return at
+      ? t('content_retry_open_at', 'ChatGPT did not open the project in time. The handoff is saved; the app tries again at $1.',
+        at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))
+      : t('content_retry_open_soon', 'ChatGPT did not open the project in time. The handoff is saved; the app tries again soon.');
+  }
+
   function stageView(input) {
     const { job, goal, phase = nativePhase, summary } = input;
     if (job && job.busy) {
       const stage =
         job.stage === 'opening'
           ? t('content_stage_opening_fresh_chat', 'Opening a fresh chat')
-          : job.stage === 'waiting-for-browser'
+          : job.stage === 'retrying'
+            ? t('content_stage_retrying_open', 'Trying again to open the fresh chat')
+            : job.stage === 'waiting-for-browser'
             ? t('content_stage_waiting_for_chrome', 'Waiting for Chrome')
             : phase === 'delivering'
               ? t('content_stage_saving_handoff', 'Saving the handoff')
@@ -9538,14 +9636,14 @@
         job.sourceSend &&
         (job.sourceSend.state === 'dispatched-unresolved' || job.sourceSend.state === 'sent');
       const at =
-        job.stage === 'opening' || job.stage === 'waiting-for-browser'
+        job.stage === 'opening' || job.stage === 'retrying' || job.stage === 'waiting-for-browser'
           ? 3
           : phase === 'delivering'
             ? 2
             : phase === 'prompting' || phase === 'waiting' || asked
               ? 1
               : 0;
-      return { stage, detail: summary?.detail || '', body: '', kind: 'compact', steps: COMPACT_STEPS, at, done: false };
+      return { stage, detail: job.stage === 'retrying' ? retryingNote(job) : summary?.detail || '', body: '', kind: 'compact', steps: COMPACT_STEPS, at, done: false };
     }
     const goalView = goalStageView(goal);
     if (goalView) return goalView;
@@ -12553,7 +12651,7 @@
       ))) {
         return void (await fail(t(
           'content_bootstrap_project_open_failed',
-          'ChatGPT could not open the source Project through its native link; nothing was sent'
+          'ChatGPT could not open the source Project; nothing was sent'
         ), 'project-entry:' + projectEntryFailure));
       }
       // The provider's own SPA link consumes the opening URL. Carry this claimed command
@@ -12953,22 +13051,6 @@
     agent = boot.agent || null;
     agentCommandId = agent && typeof boot.id === 'string' ? boot.id : null;
 
-    // A resume is committed from its unique server-authored marker: refreshFiber() performs that
-    // commit before ordinary journal events, which also prevents a shadow session from claiming
-    // chat B. But that commit needs this page to find the marked message, and on 2026-09-02 it
-    // never did: the brief was sent, the prime in chat B read its predecessor session and went
-    // to work, and the marker was never redeemed — so the session stayed on chat A, chat B was
-    // refused AGENTS_BUSY as a stranger, and the loop was dead until the user noticed. So the
-    // id this send produces is reported like a worker's, below, and the app commits from the
-    // ACK exactly as it does from the marker; whichever arrives first wins, the other is
-    // already committed. The journal gate is released when the app's own feed says this chat
-    // is the resume destination — see pullActivity — not here, because this ACK's reply is the
-    // outbox's, not the app's.
-    if (boot.type === 'resume') {
-      const found = bootstrapConversation();
-      if (found) rememberResumeGoalPending(found, boot.id);
-    }
-
     // A revival already names and repeatedly proved the exact conversation before the send.
     // Once ChatGPT accepts that user message there is nothing left to discover, and waiting on
     // a 500 ms timer creates a duplicate-delivery window in background tabs: the page can reload
@@ -12988,13 +13070,44 @@
     // already present. Reuse the receipt observer and the same 40s ceiling instead.
     // The route and exact submitted user row must agree for workers as for resumes;
     // a missing receipt is still ambiguous and cannot report a successful binding.
-    let found = null;
-    do {
+    const earlyResume = boot.type === 'resume' ? bootstrapConversation() : null;
+    // Keep an already proved receipt's Goal recovery hint even if reporting expires here.
+    if (earlyResume) rememberResumeGoalPending(earlyResume, boot.id);
+    let found = earlyResume;
+    while (!found && reportingBootstrap()) {
       found = await waitPageView(bootstrapConversation, reportingBootstrap,
         boot.type === 'worker' ? 40000 : Math.min(40000, commandWaitMs(40000, 2_000)));
-    } while (!found && boot.type === 'worker' && alive && reportingBootstrap() && Date.now() < reportBy);
+      if (boot.type !== 'worker' || !alive || Date.now() >= reportBy) break;
+    }
     if (!found || !reportingBootstrap()) return;
-    if (boot.type === 'resume') rememberResumeGoalPending(found, boot.id);
+    if (boot.type === 'resume') {
+      if (!earlyResume) rememberResumeGoalPending(found, boot.id);
+      // Commit the exact native receipt before the ACK so the first tools and journal can
+      // use the transferred session. The ACK remains the fallback if /compact is delayed.
+      const current = () => reportingBootstrap() && CLF_DOM.conversationId() === found &&
+        acceptedBootstrap?.conversationId === found && acceptedBootstrap.epoch === epoch;
+      if (current()) {
+        let deadline;
+        const waitForCheckpoint = new Promise(resolve => {
+          deadline = setTimeout(() => {
+            console.info('[CoS] Resume checkpoint still pending after 2 s; sending the command ACK.');
+            resolve(null);
+          }, 2_000);
+        });
+        const checkpoint = await Promise.race([
+          ask({
+            type: 'compact',
+            conversationId: found,
+            token: resumeMarker[2],
+            destinationMessageId: acceptedBootstrap.messageId
+          }, current),
+          waitForCheckpoint
+        ]).finally(() => clearTimeout(deadline));
+        if (!alive || CLF_DOM.conversationId() !== found) return;
+        if (current() && checkpoint?.ok === true && checkpoint.data?.committed === true &&
+            checkpoint.data.conversationId === found) releaseContinuationJournal();
+      }
+    }
     const report = { type: 'ack', id: boot.id, status: 'sent', conversationId: found, agent, client: RUN_ID };
     let acknowledged = await ask(report);
     // No answer means the extension's worker did not take it (stopped or restarting), not a refusal:
@@ -14248,10 +14361,16 @@
         return ownUnsent.includes(sendText(shown)) || ownUnsent.includes(sendText(unescapeMarkdown(shown)));
       };
       const leftover = !ownResidue && ownLeftover();
-      if ((!ownsFreshPage() && CLF_DOM.composerText(composer).trim() && !ownResidue && !leftover) || CLF_DOM.hasComposerAttachments()) return fail(t(
+      const draftText = !ownsFreshPage() && CLF_DOM.composerText(composer).trim() && !ownResidue && !leftover;
+      const draftAttachments = CLF_DOM.hasComposerAttachments();
+      if (draftText || draftAttachments) return fail(t(
         'content_delivery_existing_draft',
-        'ChatGPT already contains an unsent draft. Send or clear that draft in Chrome before trying again.'
-      ));
+        'ChatGPT already contains an unsent draft. Send or clear that draft in this browser before trying again.'
+      ),
+      // The app logs this code beside the refusal (#2391, #2409): the words are the same for all of these.
+      // An attachment wins; for text, `no-leftovers` means the app listed no earlier text of its own to
+      // compare with, so a stale leftover of the app cannot be told from a person's draft. Never the text.
+      draftAttachments ? 'draft-attachments' : ownUnsent.length ? 'draft-text' : 'draft-text-no-leftovers');
       if (message.directTurn) {
         // The offer only wakes this document. The just-committed outbox claim names the exact turn
         // this message is for; a changed turn or a lost claim forbids sending it into another one.
@@ -14604,6 +14723,64 @@
       void check();
     });
   }
+
+  /** The page's own editor saves the title. The companion makes no provider API calls here. */
+  async function renameWebChatFromMenu(request) {
+    const { id, conversationId: target, expectedTitle, accountKey, title, expiresAt } = request;
+    const startEpoch = epoch;
+    const samePage = () => alive && epoch === startEpoch && conversationId === target && CLF_DOM.conversationId() === target;
+    const current = () => samePage() && Date.now() < expiresAt;
+    if (!current() || typeof title !== 'string' || !title.trim() || title.length > 120 ||
+        typeof expectedTitle !== 'string' || !expectedTitle || typeof id !== 'string') return { reason: 'rename-canceled' };
+    const accountFailure = async () => {
+      const proof = await CLF_DOM.readRenameAccount(target);
+      if (!proof.accountKey || typeof accountKey !== 'string') return proof.reason ?? 'account-unconfirmed';
+      return proof.accountKey === accountKey ? null : 'account-mismatch';
+    };
+    const invalidAccount = await accountFailure();
+    if (invalidAccount) return { reason: invalidAccount };
+    if (!current()) return { reason: 'rename-canceled' };
+    const observed = CLF_DOM.nativeConversationTitle(target);
+    if (observed === title) return { title };
+    if (observed !== expectedTitle) return { reason: observed ? 'title-changed' : 'title-unconfirmed' };
+    const control = CLF_DOM.nativeChatRenameControl(target, expectedTitle);
+    if (!control) return { reason: 'native-trigger-unavailable' };
+    const { trigger, row } = control;
+    trigger.click();
+    const menuItem = () => CLF_DOM.nativeChatRenameItem(trigger);
+    let item = await waitPageView(menuItem, current, 700);
+    if (!item && current() && trigger.getAttribute('aria-expanded') === 'false' &&
+        CLF_DOM.nativeChatRenameControl(target, expectedTitle)?.trigger === trigger) {
+      // Some native triggers open on click, others on pointerdown. Only try pointerdown while
+      // the same trigger is still closed so it cannot toggle a menu that already opened.
+      trigger.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, pointerType: 'mouse' }));
+      item = await waitPageView(menuItem, current, 700);
+    }
+    if (!item) return { reason: 'native-menu-unavailable' };
+    if (!current()) return { reason: 'rename-canceled' };
+    // A modal menu can hide the sidebar from accessibility queries. The editor
+    // still has to appear within the same row and contain the expected title.
+    const menuTitle = CLF_DOM.nativeConversationTitle(target);
+    if (menuTitle && menuTitle !== expectedTitle) return { reason: 'title-changed' };
+    const previousInputs = new Set(row.querySelectorAll('input'));
+    item.click();
+    const editor = () => CLF_DOM.nativeChatRenameInput(row, target, expectedTitle, previousInputs);
+    const input = await waitPageView(editor, current, 1000);
+    if (!input) return { reason: 'native-editor-unavailable' };
+    const invalidAtSave = current() ? await accountFailure() : null;
+    const accepted = !invalidAtSave && current() && editor() === input
+      ? await ask({ type: 'web_chat_rename_commit', id }, current) : null;
+    if (invalidAtSave || !current() || editor() !== input || accepted?.ok !== true) {
+      if (samePage() && editor() === input) input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      return { reason: invalidAtSave ?? 'rename-canceled' };
+    }
+    if (!CLF_DOM.fillNativeTextInput(input, title) || !current() || !input.isConnected || document.activeElement !== input) {
+      return { reason: 'native-input-rejected' };
+    }
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
+    const confirmed = await waitPageView(() => CLF_DOM.nativeConversationTitle(target) === title, current, 2000);
+    return confirmed ? { title } : { reason: 'native-rename-unconfirmed' };
+  }
   /**
    * Measured 2026-09-27 on ChatGPT's plugin page: the connector and its tools render about
    * 100 ms before the "Refresh tools" control, and the page keeps loading for a moment after
@@ -14685,7 +14862,7 @@
         form = await waitPageView(() => CLF_DOM.projectCreateForm(), marked, 8_000, 250);
       }
       if (!form) return fail('ChatGPT did not open its Create project dialog');
-      if (!CLF_DOM.fillProjectName(form.input, request.name)) return fail('The Project name could not be entered');
+      if (!CLF_DOM.fillNativeTextInput(form.input, request.name)) return fail('The Project name could not be entered');
       const ready = await waitPageView(() => { const now = CLF_DOM.projectCreateForm(); return now && !now.submit.disabled && now.input.value === request.name ? now : null; }, marked, 5_000, 250);
       if (!ready) return fail('ChatGPT did not accept the Project name');
       // The Projects ChatGPT already lists: the new one's id must not be among them, so another
@@ -14710,11 +14887,15 @@
     // Settings routes share a conversation epoch. A different marked settings URL is
     // still a navigation, never permission to act or attribute this page's failed read.
     const ownsRequest = () => epoch === requestEpoch && location.href === requestHref && ownsPluginRefreshPage(request.id);
-    const fail = error => ownsRequest() ? ask({ type: 'plugin_refresh', action: 'fail', id: request.id, error }, ownsRequest) : null;
+    let schemaDiagnostic = null;
+    const onDiagnostic = diagnostic => { schemaDiagnostic = diagnostic; };
+    const fail = error => ownsRequest() ? ask({ type: 'plugin_refresh', action: 'fail', id: request.id, error,
+      ...(schemaDiagnostic ? { diagnostic: schemaDiagnostic } : {}) }, ownsRequest) : null;
     const canonical = value => Array.isArray(value) ? `[${value.map(canonical).join(',')}]` : value && typeof value === 'object' ? `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}` : JSON.stringify(value);
     const schemaKey = tools => Array.isArray(tools) ? canonical(tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })).sort((a, b) => a.name.localeCompare(b.name))) : null;
     try {
       const current = () => ownsRequest() && CLF_DOM.pluginManagementIdle();
+      const manualRecreation = request.observeOnly === true && request.manualRecreation === true && !!request.appId;
       const listUrl = new URL(location.href);
       const pathList = listUrl.pathname === '/settings/plugins-settings' && !listUrl.hash;
       if (pathList || (listUrl.pathname === '/' && listUrl.hash === '#settings/Plugins')) {
@@ -14728,8 +14909,10 @@
           location.assign(url.href); return true;
         }
         let linkHref = null, unavailableInstalled = false;
+        const installedButtons = () => CLF_DOM.pluginInstalledButtons(request.connectorName, installedAppId, installedSurface, true,
+          ...(manualRecreation ? [true] : []));
         const buttons = await waitPageView(() => {
-          const found = CLF_DOM.pluginInstalledButtons(request.connectorName, installedAppId, installedSurface, true);
+          const found = installedButtons();
           // Native discovery distinguishes no observed row from an installed target that
           // cannot be used. Let hydration resolve it within the existing wait, then report
           // the known failure rather than leaving the request silently pending forever.
@@ -14751,11 +14934,11 @@
           // The native installed link already names an exact management route. Recheck
           // the same visible owner across the await and carry custody into navigation;
           // reading the destination's schema is a later step, not a prerequisite here.
-          const found = CLF_DOM.pluginInstalledButtons(request.connectorName, installedAppId, installedSurface, true);
+          const found = installedButtons();
           if (!current() || !button.isConnected || found?.length !== 1 || found[0] !== button || button.href !== linkHref) return false;
           const url = new URL(linkHref, requestHref);
           const route = /^\/settings\/plugins-settings\/plugin_(asdk_app_[a-zA-Z0-9_-]+)$/.exec(url.pathname);
-          if (url.origin !== listUrl.origin || !route || url.hash || (installedAppId && route[1] !== installedAppId)) return false;
+          if (url.origin !== listUrl.origin || !route || url.hash || (installedAppId && route[1] !== installedAppId && !manualRecreation)) return false;
           url.searchParams.set('cos-plugin-refresh', request.id);
           location.assign(url.href); return true;
         }
@@ -14778,8 +14961,10 @@
       // DOM observer and polling, with the same one-minute bound as post-refresh reads.
       // Slow native settings hydration can exceed 12 seconds; no click is claimed yet.
       const settle = settledPluginView();
+      const recreationRoute = manualRecreation && /^\/settings\/plugins-settings\/plugin_asdk_app_[a-zA-Z0-9_-]+$/.test(location.pathname) &&
+        pluginViewAppId(location.href) !== request.appId;
       const view = await waitPageView(async () => {
-        const next = await CLF_DOM.pluginRefreshView(request.connectorName, request.tools, request.appId, request.surface);
+        const next = await CLF_DOM.pluginRefreshView(request.connectorName, request.tools, recreationRoute ? null : request.appId, request.surface, onDiagnostic);
         const appId = pluginViewAppId(location.href);
         return settle(appId && next?.appId === appId && Array.isArray(next.tools) && (next.tools.length > 0 || next.settled === true) ? next : null);
       }, current, 60000, 250);
@@ -14803,7 +14988,7 @@
         return false;
       }
       if (!current()) return false;
-      if (request.appId && view.appId !== request.appId) {
+      if (request.appId && view.appId !== request.appId && !recreationRoute) {
         await fail(t(
           'content_connector_settings_unverified',
           'Exact plugin settings could not be verified'
@@ -14842,7 +15027,7 @@
       // a refresh that had worked as failed in 2 of 3 runs. Look every half second, for up to a
       // minute (the worker leaves a busy tab open); the one click stays one click.
       const after = await waitPageView(async () => {
-        const next = await CLF_DOM.pluginRefreshView(request.connectorName, request.tools, appId, request.surface);
+        const next = await CLF_DOM.pluginRefreshView(request.connectorName, request.tools, appId, request.surface, onDiagnostic);
         return next && before !== expected && schemaKey(next.tools) === expected ? next : null;
       }, stillCurrent, 60000, 500);
       if (!after) {
@@ -14960,10 +15145,11 @@
     const onTarget = () => current() && cleanupCurrent() && catalogPageReady() &&
       CLF_DOM.composerText(composer) === draftText && CLF_DOM.hasComposerAttachments() === attachments;
     if (!onTarget()) return false;
-      let error;
-      const models = await CLF_DOM.inspectModelSettings(onTarget, reason => { error ??= reason; }, cleanupCurrent).catch(() => { error ??= 'inspection_failed'; return null; });
+      // The locked Instant fallback (#2571) is a note beside the first failure reason, not a reason: both reach the app.
+      let error, instantFallback = false;
+      const models = await CLF_DOM.inspectModelSettings(onTarget, reason => { if (reason === 'instant_fallback') instantFallback = true; else error ??= reason; }, cleanupCurrent).catch(() => { error ??= 'inspection_failed'; return null; });
       if (!onTarget()) return false;
-      const result = await ask({ type: 'model_catalog', nonce: message.nonce, models, error });
+      const result = await ask({ type: 'model_catalog', nonce: message.nonce, models, error, ...(instantFallback ? { instantFallback: true } : {}) });
       return result?.ok === true;
     } finally { modelCatalogBusy = false; }
   }
@@ -15057,9 +15243,20 @@
         return true;
       }
       if (message.type === 'clf-check-web-chat-title') {
-        sendResponse({ title: alive && conversationId === message.conversationId
-          ? CLF_DOM.confirmedConversationTitle(message.conversationId) : null });
+        const current = () => alive && conversationId === message.conversationId;
+        if (message.accountProof === true) {
+          void CLF_DOM.readRenameAccount(message.conversationId).then(proof => {
+            const confirmed = proof.accountKey && current() ? CLF_DOM.nativeConversationTitle(message.conversationId) : null;
+            sendResponse(confirmed ? { title: confirmed, accountKey: proof.accountKey } : { title: null, reason: proof.reason });
+          }).catch(() => sendResponse({ title: null, reason: 'account-unconfirmed' }));
+          return true;
+        }
+        sendResponse({ title: current() ? CLF_DOM.confirmedConversationTitle(message.conversationId) : null });
         return false;
+      }
+      if (message.type === 'clf-rename-web-chat') {
+        void renameWebChatFromMenu(message).then(sendResponse).catch(() => sendResponse({ reason: 'native-rename-unavailable' }));
+        return true;
       }
       if (message.type === 'clf-image-export') {
         void exportNativeImage(message).then(sendResponse).catch(() => sendResponse({ error: 'fetch_failed' }));
@@ -15086,8 +15283,11 @@
       }
       // Diagnostics report: which of ChatGPT's controls this page still has. Booleans only.
       if (message.type === 'clf-page-checks') {
-        sendResponse(CLF_DOM.pageChecks());
-        return false;
+        // The model picker's shape is read now (a structural miss is read again after five seconds): one word of a closed set.
+        void CLF_DOM.pickerShape().catch(() => 'unknown').then(modelPicker => sendResponse({ ...CLF_DOM.pageChecks(), modelPicker,
+          // The episode lets the app log one drift once, and a relapse again, whichever tab reports it.
+          ...(String(modelPicker).startsWith('drift:') && CLF_DOM.pickerEpisode?.() ? { modelPickerEpisode: CLF_DOM.pickerEpisode() } : {}) }));
+        return true;
       }
       // Popup diagnostics. Ids and counters only — no prose, no transcript, no page text.
       if (message.type === 'clf-page-status') {

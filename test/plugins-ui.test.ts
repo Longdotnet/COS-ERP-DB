@@ -211,6 +211,23 @@ it('keeps plugin connection setup local, preserves a draft and saves through the
   expect(document.querySelector('#pluginDialog .plugin-tools')).toBeNull();
 });
 
+// #2394: with the built-in browser chosen, "Open Tunnels" opens OpenAI Platform there, where no Platform session
+// exists. Setup's own copy of the button has an "Open in another browser" beside it; this panel had none.
+it('offers the tunnel page in another browser beside Open Tunnels only while the built-in browser is chosen', async () => {
+  const state = (chatBrowser?: string) => ({ hasApiKey: true, config: { tunnel: { kind: 'openai', tunnelId: 'core', pluginsTunnelId: '' }, ui: { theme: 'dark', ...(chatBrowser ? { chatBrowser } : {}) } }, status: { surfaces: [] } }) as unknown as AppState;
+  const buttons = () => [...document.querySelectorAll<HTMLButtonElement>('#pluginDialog button')];
+  initPlugins(); applyPluginsState(state('cos')); await tick();
+  document.getElementById('pluginsSetupLink')!.click();
+  buttons().find(node => node.textContent === 'Open Tunnels')!.click(); await tick();
+  expect(api.openLink).toHaveBeenLastCalledWith('https://platform.openai.com/settings/organization/tunnels');
+  buttons().find(node => node.textContent === 'Open in another browser')!.click(); await tick();
+  expect(api.openLink).toHaveBeenLastCalledWith('https://platform.openai.com/settings/organization/tunnels', { external: true });
+  applyPluginsState(state('chrome')); await tick();
+  document.getElementById('pluginsSetupLink')!.click();
+  expect(buttons().some(node => node.textContent === 'Open Tunnels')).toBe(true);
+  expect(buttons().some(node => node.textContent === 'Open in another browser')).toBe(false);
+});
+
 // #1872: a saved Plugins tunnel ID that OpenAI doesn't know kept a failing Plugins connection with no way to remove it.
 it('turns off a saved Plugins connection by clearing only its tunnel ID, and offers it only while one is saved', async () => {
   const next = { hasApiKey: true, config: { tunnel: { kind: 'openai', tunnelId: 'core-original', desktopTunnelId: 'desktop-original', pluginsTunnelId: 'plugins-original' }, ui: { theme: 'dark' } }, status: { surfaces: [{ id: 'plugins', state: 'error', detail: 'OpenAI refused the tunnel (HTTP 404)', tools: [], connectorName: 'Chat On Steroids Plugins', description: 'External tools' }] } } as unknown as AppState;
@@ -459,4 +476,16 @@ it.each(['before', 'after'] as const)('shows no load error for a plugin refresh 
   await second;
   if (order === 'after') await fail();
   expect(document.querySelectorAll('#pluginsInstalled .plugin-card')).toHaveLength(1);
+});
+
+// WCAG 2.5.3: the card is one button, so a person who says the words they see ("Memory", "Ready") or a
+// screen reader that reads the name must find them in its accessible name. "Open Memory" left out the
+// status and the tool count that the card shows.
+it('names a plugin card button with everything the card shows', async () => {
+  await refreshPlugins();
+  const entry = document.querySelector<HTMLButtonElement>('.plugin-entry')!;
+  const shown = (entry.textContent ?? '').replace(/\s+/g, ' ').trim();
+  const name = (entry.getAttribute('aria-label') ?? shown).replace(/\s+/g, ' ').trim();
+  expect(shown.length).toBeGreaterThan(0);
+  expect(name.toLowerCase()).toContain(shown.toLowerCase());
 });

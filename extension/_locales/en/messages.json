@@ -63,7 +63,7 @@
     "message": "the command did not authorize Project entry; nothing was sent"
   },
   "content_bootstrap_project_open_failed": {
-    "message": "ChatGPT could not open the source Project through its native link; nothing was sent"
+    "message": "ChatGPT could not open the source Project; nothing was sent"
   },
   "content_bootstrap_project_source_changed": {
     "message": "the Project entry no longer matches the source conversation; nothing was sent"
@@ -324,7 +324,7 @@
     "message": "The ChatGPT editor did not become writable before sending."
   },
   "content_delivery_existing_draft": {
-    "message": "ChatGPT already contains an unsent draft. Send or clear that draft in Chrome before trying again."
+    "message": "ChatGPT already contains an unsent draft. Send or clear that draft in this browser before trying again."
   },
   "content_delivery_signed_out": {
     "message": "ChatGPT is not signed in in this browser. Sign in to ChatGPT there, then send again."
@@ -1276,5 +1276,14 @@
   },
   "content_revival_draft_appeared": {
     "message": "Something was typed in the chat while the worker's wake was getting ready, so the wake did not replace it."
+  },
+  "content_stage_retrying_open": {
+    "message": "Trying again to open the fresh chat"
+  },
+  "content_retry_open_at": {
+    "message": "ChatGPT did not open the project in time. The handoff is saved; the app tries again at $1."
+  },
+  "content_retry_open_soon": {
+    "message": "ChatGPT did not open the project in time. The handoff is saved; the app tries again soon."
   }
 }

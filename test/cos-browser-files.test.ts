@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SurfaceRegistrar } from '../src/main/mcp/kernel.js';
 import type { Capabilities } from '../src/shared/types.js';
+import { getConfig } from '../src/main/config.js';
 
 const state = vi.hoisted(() => ({
   caller: { sessionId: 'session-a' } as { sessionId?: string } | null,
@@ -51,6 +52,23 @@ beforeEach(() => {
 });
 
 describe('COS browser file references', () => {
+  it('does not expose or dispatch browser_files while browser tools are disabled', async () => {
+    const handler = registrar();
+    const config = getConfig();
+    const previous = config.mcp;
+    const register = vi.fn();
+    try {
+      config.mcp = { ...previous, browserToolsEnabled: false };
+      registerBrowserFilesTool({ exposedCaps: { screen: true }, register } as unknown as SurfaceRegistrar);
+      expect(register).not.toHaveBeenCalled();
+      const response = await handler({ action: 'capture_screen' });
+      expect(response.isError).toBe(true);
+      expect(response.content[0]).toMatchObject({ type: 'text', text: expect.stringContaining('TOOL_DISABLED') });
+    } finally {
+      config.mcp = previous;
+    }
+  });
+
   it('returns the standard nested-tool {value} envelope for a native-scale current-screen PNG', async () => {
     const result = await registrar()({ action: 'capture_screen' });
     expect(result.structuredContent).toEqual({

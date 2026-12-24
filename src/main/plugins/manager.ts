@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { ToolSchema } from '@modelcontextprotocol/core';
 import { Client, ProtocolError, SdkError, SdkErrorCode, SdkHttpError, StreamableHTTPClientTransport, UnauthorizedError, type Tool, type CallToolResult } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
-import { getMcpConfigForManifest, vAny } from '@anthropic-ai/mcpb/browser';
+import { getMcpConfigForManifest, McpbStoredManifestSchema } from './mcpb-manifest.js';
 import { getSecret, setSecret, clearSecret } from '../secrets.js';
 import { readDurable, writeDurableNow } from '../durable.js';
 import { envValue, setEnvValue } from '../env.js';
@@ -15,6 +15,7 @@ import { installSource, pluginEnvironment, resolveGithub, stopInstallers, type I
 import { terminateProcessTree } from '../exec.js';
 import { pluginCatalog, reviewedPluginLicense } from './catalog.js';
 import sharp from 'sharp';
+import { hasRasterSignature } from '../fsops.js';
 import { pluginExposure } from './exposure.js';
 import { logInfo, logWarn } from '../logger.js';
 import { SURFACES, surfaceDefinition } from '../mcp/surfaces.js';
@@ -314,7 +315,14 @@ export class PluginManager {
         return false;
       if (!path.resolve(p.directory).startsWith(path.resolve(this.root, p.id) + path.sep)) return false;
       this.validateConfig(p.config);
-      if (p.launch.manifest) vAny.McpbManifestSchema.parse(p.launch.manifest);
+      if (p.launch.manifest) {
+        const manifest = McpbStoredManifestSchema.safeParse(p.launch.manifest);
+        if (!manifest.success) {
+          const issue = manifest.error.issues[0];
+          logWarn(`Plugin ${p.id}: saved record skipped, its MCPB manifest is invalid (${manifest.error.issues.length} issue(s); first at "${issue?.path.join('.') ?? ''}": ${issue?.code}).`);
+          return false;
+        }
+      }
       return true;
     } catch {
       return false;
@@ -358,7 +366,7 @@ export class PluginManager {
       const catalog = pluginCatalog.find((p) => p.id === catalogId);
       return { fields: catalog?.fields, homepage: catalog?.homepage };
     }
-    const manifest = vAny.McpbManifestSchema.parse(launch.manifest);
+    const manifest = McpbStoredManifestSchema.parse(launch.manifest);
     return {
       homepage: manifest.homepage,
       fields: Object.entries(manifest.user_config ?? {}).map(([key, field]) => ({
@@ -415,7 +423,7 @@ export class PluginManager {
           ...this.installationMetadata(launch, catalog?.id),
         };
         if (launch.manifest) {
-          const manifest = vAny.McpbManifestSchema.parse(launch.manifest);
+          const manifest = McpbStoredManifestSchema.parse(launch.manifest);
           row.name = manifest.display_name ?? manifest.name;
         }
         if (row.fields?.some((f) => f.secret && f.key in row!.config))
@@ -817,20 +825,19 @@ export class PluginManager {
       } else {
         let launch = { command: row.launch.command, args: row.launch.args, env: {} as Record<string, string> };
         if (row.launch.manifest) {
-          const manifest = vAny.McpbManifestSchema.parse(row.launch.manifest);
+          const manifest = McpbStoredManifestSchema.parse(row.launch.manifest);
           const missing = Object.entries(manifest.user_config ?? {})
             .filter(
               ([key, field]) => field.required && !(row.config[key] ?? secrets[key]) && field.default === undefined,
             )
             .map(([key]) => key);
           if (missing.length) throw new Error(`Configure required bundle fields: ${missing.join(', ')}`);
-          const cfg = await getMcpConfigForManifest({
+          const cfg = getMcpConfigForManifest({
             manifest,
             extensionPath: row.directory,
             systemDirs: {},
             userConfig: { ...row.config, ...secrets },
             pathSeparator: path.sep,
-            logger: { log: () => {}, warn: () => {}, error: () => {} },
           });
           if (!cfg?.command) throw new Error('MCPB requires unsupported configuration/runtime setup');
           launch = { command: cfg.command, args: cfg.args ?? [], env: cfg.env ?? {} };
@@ -1089,6 +1096,11 @@ export class PluginManager {
       for (const block of result.content)
         if (block.type === 'image') {
           const data = Buffer.from(block.data, 'base64');
+          // Only a file that starts with a raster image's own signature reaches libvips: it picks its decoder
+          // from the content and finds an SVG tag even behind unrelated bytes, whatever mimeType says (the
+          // bundled librsvg has a memory-safety advisory until sharp 0.35.5+ is bundled).
+          if (!hasRasterSignature(data))
+            return errorResult('PLUGIN_IMAGE_UNSUPPORTED: Only PNG, JPEG, GIF, WebP and AVIF images are accepted.');
           const info = await sharp(data, { limitInputPixels: 36000000 }).metadata();
           if (!info.width || !info.height || info.width * info.height > 36000000)
             return errorResult('PLUGIN_IMAGE_TOO_LARGE: Image exceeds the decoded-pixel limit.');

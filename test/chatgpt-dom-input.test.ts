@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const source = readFileSync(new URL('../extension/chatgpt-dom.js', import.meta.url), 'utf8');
 interface DomApi {
   insertPrompt(text: string, mode?: boolean | 'append', failure?: (reason: string) => void): boolean;
+  clearResumeResidue(): boolean;
   enterProject(entry: { id: string; sourceConversationId: string }, current?: () => boolean,
     failure?: (reason: string) => void): Promise<boolean>;
   setConnectorApps(value: { core?: Array<{ appId: string; linkId: string | null; name: string | null }> } | null): boolean;
@@ -128,6 +129,44 @@ it('reads the September search-unit renderer without legacy message attributes',
     expect.objectContaining({ id: 'search-user', role: 'user', text: 'Search unit question', turnId: 'search-turn' }),
     expect.objectContaining({ id: 'search-assistant', role: 'assistant', text: 'Search unit answer', turnId: 'search-turn' })
   ]);
+});
+
+describe('a restored handoff the app typed itself (#2379)', () => {
+  beforeEach(() => {
+    document.execCommand = (command, _ui, value) => {
+      const selection = document.getSelection();
+      if (document.activeElement !== box || !selection?.rangeCount) return false;
+      const range = selection.getRangeAt(0);
+      if (command === 'delete') { range.deleteContents(); return true; }
+      if (command !== 'insertHTML') return false;
+      range.deleteContents();
+      const template = document.createElement('template');
+      template.innerHTML = value || '';
+      range.insertNode(template.content);
+      return true;
+    };
+  });
+  // A handoff holds shell commands, and a line that ends in a backslash is a line continuation. The editor shows
+  // the line break as <br>, which textContent drops, so the backslash lost the newline it was written before.
+  it.each([
+    ['a line that ends in a backslash', 'Run the build:\nnpm run build \\\n  --watch\n\nDone.'],
+    ['two lines and a backslash at the end of the first', 'First line \\\nSecond line'],
+    ['plain paragraphs', 'First paragraph.\n\nSecond paragraph.']
+  ])('clears its own handoff with %s', (_name, body) => {
+    const handoff = `[[CLF-HANDOFF:abcdefghijklmnopqrst]]\n\n${body}`;
+    expect(api.insertPrompt(handoff, true)).toBe(true);
+    expect(box.textContent).not.toBe('');
+    expect(api.clearResumeResidue()).toBe(true);
+    expect(box.textContent).toBe('');
+  });
+
+  it('keeps a handoff that a person added to', () => {
+    const handoff = '[[CLF-HANDOFF:abcdefghijklmnopqrst]]\n\nnpm run build \\\n  --watch';
+    expect(api.insertPrompt(handoff, true)).toBe(true);
+    box.append(' And one more thing.');
+    expect(api.clearResumeResidue()).toBe(false);
+    expect(box.textContent).toContain('And one more thing.');
+  });
 });
 
 describe('one native HTML edit for prepared text', () => {
@@ -282,6 +321,89 @@ describe('native Project entry readiness', () => {
     document.body.prepend(header);
     return header.querySelector('a')!;
   }
+
+  function sidebarProjectRow(id = entry.id, label = 'Example Academy') {
+    const row = document.createElement('div');
+    row.setAttribute('data-sidebar-project-mode', 'chatgpt');
+    row.setAttribute('data-app-action-sidebar-project-row', '');
+    row.setAttribute('data-app-action-sidebar-project-id', id);
+    row.setAttribute('data-app-action-sidebar-project-label', label);
+    row.setAttribute('role', 'button');
+    row.setAttribute('aria-expanded', 'true');
+    row.innerHTML = `<button type="button" data-uniform aria-haspopup="menu" aria-label="Projektaktionen für ${label}"></button>
+      <span style="opacity:0"><button type="button" data-uniform aria-label="Neuer Chat in ${label}"></button></span>`;
+    return row;
+  }
+
+  it('enters through the exact native Project new-chat button when the new shell has no home link', async () => {
+    dom.reconfigure({ url: `https://chatgpt.com/g/${entry.id}-example/c/${entry.sourceConversationId}` });
+    box.textContent = '';
+    const sidebar = document.createElement('nav');
+    const wanted = sidebarProjectRow();
+    const foreign = sidebarProjectRow('g-p-99999999888877776666555555555555');
+    const hidden = sidebarProjectRow();
+    hidden.style.display = 'none';
+    sidebar.append(foreign, hidden, wanted);
+    document.body.prepend(sidebar);
+    const newChat = wanted.querySelectorAll('button')[1]!;
+    const clicks = vi.fn(() => { dom.reconfigure({ url: projectUrl }); });
+    const otherClicks = vi.fn();
+    newChat.addEventListener('click', clicks);
+    for (const node of sidebar.querySelectorAll('button')) {
+      if (node !== newChat) node.addEventListener('click', otherClicks);
+    }
+    const entered = api.enterProject(entry);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(await entered).toBe(true);
+    expect(clicks).toHaveBeenCalledTimes(1);
+    expect(otherClicks).not.toHaveBeenCalled();
+  });
+
+  it('refuses ambiguous native Project new-chat buttons rather than guessing', async () => {
+    dom.reconfigure({ url: `https://chatgpt.com/c/${entry.sourceConversationId}` });
+    box.textContent = '';
+    const row = sidebarProjectRow();
+    row.append(row.querySelectorAll('button')[1]!.cloneNode(true));
+    document.body.prepend(row);
+    const clicks = vi.fn();
+    row.querySelectorAll('button').forEach(button => button.addEventListener('click', clicks));
+    const failure = vi.fn();
+    const entered = api.enterProject(entry, undefined, failure);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(await entered).toBe(false);
+    expect(clicks).not.toHaveBeenCalled();
+    expect(failure).toHaveBeenCalledWith('source-ready-timeout:last=candidate-count-2');
+  });
+
+  it('reveals the collapsed sidebar and Projects section once before entering the exact Project', async () => {
+    dom.reconfigure({ url: `https://chatgpt.com/c/${entry.sourceConversationId}` });
+    box.textContent = '';
+    const opener = document.createElement('button');
+    opener.setAttribute('data-testid', 'open-sidebar-button');
+    opener.setAttribute('aria-expanded', 'false');
+    document.body.prepend(opener);
+    const section = document.createElement('section');
+    section.setAttribute('data-app-action-sidebar-section', '');
+    section.setAttribute('data-app-action-sidebar-section-heading', 'Projects');
+    section.setAttribute('data-app-action-sidebar-section-collapsed', 'true');
+    section.innerHTML = '<button data-app-action-sidebar-section-toggle aria-expanded="false">Projekte</button>';
+    const toggle = section.querySelector('button')!;
+    const row = sidebarProjectRow();
+    const openSidebar = vi.fn(() => { opener.remove(); document.body.prepend(section); });
+    const openProjects = vi.fn(() => {
+      section.setAttribute('data-app-action-sidebar-section-collapsed', 'false');
+      toggle.setAttribute('aria-expanded', 'true');
+      section.append(row);
+    });
+    const newChat = vi.fn(() => { dom.reconfigure({ url: projectUrl }); });
+    opener.addEventListener('click', openSidebar);
+    toggle.addEventListener('click', openProjects);
+    row.querySelectorAll('button')[1]!.addEventListener('click', newChat);
+    expect(await api.enterProject(entry)).toBe(true);
+    expect(openSidebar).toHaveBeenCalledTimes(1);
+    expect(openProjects).toHaveBeenCalledTimes(1);
+    expect(newChat).toHaveBeenCalledTimes(1);
+  });
 
   it('waits for the mounted source editor before spending its one native click', async () => {
     const link = sourceLink();
@@ -1597,12 +1719,45 @@ describe('native image readiness', () => {
       await vi.advanceTimersByTimeAsync(0);
       expect(settled).toHaveBeenCalledExactlyOnceWith(false);
       await expect(delivery).resolves.toBe(false);
-      expect(refusal).toHaveBeenCalledExactlyOnceWith('attachment-draft-changed');
+      expect(refusal).toHaveBeenCalledExactlyOnceWith('attachment-draft-changed-text');
       expect(record).not.toHaveBeenCalled();
       expect(authorize).not.toHaveBeenCalled();
       expect(click).not.toHaveBeenCalled();
       expect(box.textContent).toBe('New user draft');
     } finally { draft.dispose(); }
+  });
+  it.each(['editor-replaced', 'editor-missing', 'target-revoked', 'trusted-interaction'])('reports attachment draft refusal (%s) without submitting', async reason => {
+    const input = upload(); input.accept = '';
+    const host = input.form!;
+    const listen = vi.spyOn(host, 'addEventListener');
+    let current = true;
+    const draft = api.captureComposerDraft('Exact app prompt', () => current);
+    const refusal = vi.fn();
+    const authorize = vi.fn(async () => true);
+    const click = vi.fn(); button.addEventListener('click', click);
+    try {
+      const file = new dom.window.File(['image bytes'], 'capture.png', { type: 'image/png' });
+      const uploadResult = api.uploadImages([], () => true, draft, [file], refusal);
+      const delivery = uploadResult.then(ready => ready && draft.current() && api.send({ beforeSend: authorize }));
+      await vi.advanceTimersByTimeAsync(0);
+      if (reason === 'editor-replaced') box.replaceWith(box.cloneNode(true));
+      if (reason === 'editor-missing') box.remove();
+      if (reason === 'target-revoked') current = false;
+      if (reason === 'trusted-interaction') {
+        // JSDOM cannot synthesize trusted browser events. Exercise the captured listener's predicate.
+        const handler = listen.mock.calls.find(([type]) => type === 'pointerdown')?.[1] as EventListener;
+        expect(handler).toBeTypeOf('function');
+        handler.call(host, { isTrusted: true } as Event);
+      }
+      host.insertAdjacentHTML('beforeend', '<button type="button" aria-label="Remove file: capture.png"></button>');
+      await vi.advanceTimersByTimeAsync(0);
+      await expect(delivery).resolves.toBe(false);
+      expect(refusal).toHaveBeenCalledExactlyOnceWith(`attachment-draft-changed-${reason}`);
+      expect(authorize).not.toHaveBeenCalled();
+      expect(click).not.toHaveBeenCalled();
+      // With the editor gone there is no composer text left to preserve.
+      expect(api.composerText()).toBe(reason === 'editor-missing' ? '' : 'Exact app prompt');
+    } finally { draft.dispose(); listen.mockRestore(); }
   });
   it.each([['a different name repeated', 'other.zipother.zip'], ['the name and more', 'notes.zip (copy)'], ['the name three times', 'notes.zipnotes.zipnotes.zip']])(
     'still refuses an open label that is not the shown name or exactly it twice (%s)', (_case, label) => {
@@ -1720,6 +1875,109 @@ describe('native image readiness', () => {
     } finally {
       draft.dispose();
       read.mockRestore();
+    }
+  });
+  // #2474: ChatGPT can re-encode a pasted PNG to WebP and rename the tile with a timestamp.
+  const pngBytes = (width: number, height: number) => {
+    const bytes = new Uint8Array(33);
+    bytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]);
+    const view = new DataView(bytes.buffer);
+    view.setUint32(16, width); view.setUint32(20, height);
+    return bytes;
+  };
+  it.each([
+    { scenario: 'a WebP copy at the original pixel size', expected: true },
+    { scenario: 'a WebP copy of another pixel size', height: 1080 },
+    { scenario: 'a different name', name: 'other(20261211-215426).webp' },
+    { scenario: 'a name without the timestamp', name: 'image.webp' },
+    { scenario: 'a timestamp in another extension', name: 'image(20261211-215426).gif' },
+    { scenario: 'an extra attachment', extra: true },
+    { scenario: 'a preview that is not decoded yet', decoded: false },
+    { scenario: 'a preview that is not an image data URL', src: 'https://example.invalid/a.webp' },
+    { scenario: 'an original that is not a PNG', notPng: true },
+    { scenario: 'disabled Send', disabled: true },
+  ])('checks the pixel size of a re-encoded timestamped attachment ($scenario)', async ({
+    name = 'image(20261211-215426).webp', height = 1079, extra = false, decoded = true, notPng = false, disabled = false,
+    src = 'data:image/webp;base64,YQ==', expected = false
+  }) => {
+    const input = upload();
+    input.accept = '';
+    const draft = api.captureComposerDraft('Exact app prompt');
+    const recordAttachments = vi.spyOn(draft, 'attachments');
+    const authorize = vi.fn(async () => true);
+    const click = vi.fn(() => user('Exact app prompt'));
+    button.addEventListener('click', click);
+    button.disabled = disabled;
+    input.addEventListener('change', () => {
+      const area = document.createElement('div');
+      area.setAttribute('data-composer-attachments', '');
+      area.innerHTML = `<div role="button" aria-label="${name}"><img alt="${name}" src="${src}"><button type="button" aria-label="Quitar ${name}"></button></div>`;
+      const image = area.querySelector('img')!;
+      Object.defineProperty(image, 'complete', { value: decoded });
+      Object.defineProperty(image, 'naturalWidth', { value: decoded ? 1919 : 0 });
+      Object.defineProperty(image, 'naturalHeight', { value: decoded ? height : 0 });
+      if (extra) area.insertAdjacentHTML('beforeend', '<button type="button" aria-label="Other attachment"></button>');
+      input.form!.append(area);
+    });
+    const file = new dom.window.File([notPng ? 'a' : pngBytes(1919, 1079)], 'image.png', { type: 'image/png' });
+    try {
+      const delivery = api.uploadImages([], () => true, draft, [file])
+        .then(ready => ready && draft.current() && api.send({ beforeSend: authorize }));
+      const settled = vi.fn();
+      void delivery.then(settled);
+      if (expected) await vi.waitFor(() => expect(settled).toHaveBeenCalledTimes(1), { timeout: 10_000 });
+      else await vi.advanceTimersByTimeAsync(600_000);
+      await expect(delivery).resolves.toBe(expected);
+      expect(recordAttachments).toHaveBeenCalledTimes(expected ? 1 : 0);
+      expect(authorize).toHaveBeenCalledTimes(expected ? 1 : 0);
+      expect(click).toHaveBeenCalledTimes(expected ? 1 : 0);
+    } finally {
+      draft.dispose();
+    }
+  });
+  it.each([
+    { scenario: 'matching', height: 1079, expected: true },
+    { scenario: 'different', height: 1080, expected: false },
+  ])('waits for the re-encoded preview to load before checking its pixel size ($scenario size)', async ({ height, expected }) => {
+    const input = upload();
+    input.accept = '';
+    const draft = api.captureComposerDraft('Exact app prompt');
+    const recordAttachments = vi.spyOn(draft, 'attachments');
+    const authorize = vi.fn(async () => true);
+    const click = vi.fn(() => user('Exact app prompt'));
+    button.addEventListener('click', click);
+    const name = 'image(20261211-215426).webp';
+    let image!: HTMLImageElement;
+    const size = { complete: false, width: 0, height: 0 };
+    input.addEventListener('change', () => {
+      const area = document.createElement('div');
+      area.setAttribute('data-composer-attachments', '');
+      area.innerHTML = `<div role="button" aria-label="${name}"><img alt="${name}" src="data:image/webp;base64,YQ=="><button type="button" aria-label="Quitar ${name}"></button></div>`;
+      image = area.querySelector('img')!;
+      Object.defineProperty(image, 'complete', { get: () => size.complete });
+      Object.defineProperty(image, 'naturalWidth', { get: () => size.width });
+      Object.defineProperty(image, 'naturalHeight', { get: () => size.height });
+      input.form!.append(area);
+    });
+    const file = new dom.window.File([pngBytes(1919, 1079)], 'image.png', { type: 'image/png' });
+    try {
+      const delivery = api.uploadImages([], () => true, draft, [file])
+        .then(ready => ready && draft.current() && api.send({ beforeSend: authorize }));
+      const settled = vi.fn();
+      void delivery.then(settled);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(settled).not.toHaveBeenCalled();
+      // The preview decodes later; no DOM mutation, only the load event.
+      Object.assign(size, { complete: true, width: 1919, height });
+      image.dispatchEvent(new dom.window.Event('load'));
+      if (expected) await vi.waitFor(() => expect(settled).toHaveBeenCalledTimes(1), { timeout: 10_000 });
+      else await vi.advanceTimersByTimeAsync(600_000);
+      await expect(delivery).resolves.toBe(expected);
+      expect(recordAttachments).toHaveBeenCalledTimes(expected ? 1 : 0);
+      expect(authorize).toHaveBeenCalledTimes(expected ? 1 : 0);
+      expect(click).toHaveBeenCalledTimes(expected ? 1 : 0);
+    } finally {
+      draft.dispose();
     }
   });
   it.each(['duplicate', 'disabled', 'foreign'])('does not dispatch an upload with %s native ownership', async reason => {
@@ -2030,6 +2288,54 @@ describe('transport-card scan cost', () => {
     expect(api.errors()).toEqual([
       expect.objectContaining({ text: 'Stream cache expired', recoverable: true })
     ]);
+  });
+
+  // ChatGPT's own notice for a full conversation (reported on #2284): red text in an outlined card with a
+  // "Start new chat" button. The chat takes no more messages, so it is not a transport failure to retry.
+  it('records ChatGPT\'s maximum-length notice as a failure no reload can repair', () => {
+    const card = document.createElement('div');
+    card.innerHTML = '<p>You\u2019ve reached the maximum length for this conversation, but you can keep talking by starting a new chat.</p><button>Start new chat</button>';
+    document.body.append(card);
+
+    expect(api.errors()).toEqual([expect.objectContaining({
+      text: 'You\u2019ve reached the maximum length for this conversation, but you can keep talking by starting a new chat.',
+      recoverable: false,
+      fullConversation: true
+    })]);
+  });
+
+  it('does not take the notice on a retained page that CSS hides for the maximum-length notice', () => {
+    const kept = document.createElement('div');
+    kept.setAttribute('data-app-shell-page-surface', 'true');
+    kept.style.display = 'none';
+    kept.innerHTML = '<p>You\u2019ve reached the maximum length for this conversation, but you can keep talking by starting a new chat.</p><button>Start new chat</button>';
+    document.body.append(kept);
+
+    expect(api.errors()).toEqual([]);
+  });
+
+  it('keeps two visible notice cards with the same sentence as two occurrences', () => {
+    for (let at = 0; at < 2; at++) {
+      const card = document.createElement('div');
+      card.innerHTML = '<p>You\u2019ve reached the maximum length for this conversation, but you can keep talking by starting a new chat.</p><button>Start new chat</button>';
+      document.body.append(card);
+    }
+
+    const found = api.errors() as Array<{ node?: unknown }>;
+    expect(found).toHaveLength(2);
+    expect(found[0]!.node).not.toBe(found[1]!.node);
+  });
+
+  it.each([
+    ['the same words written in an answer', '<div class="markdown"><p>You\'ve reached the maximum length for this conversation, but you can keep talking by starting a new chat.</p><button>Start new chat</button></div>'],
+    ['other words beside the button', '<p>You have reached the daily limit for this feature.</p><button>Start new chat</button>'],
+    ['the sentence with extra text around it', '<p>Note: you\'ve reached the maximum length for this conversation, but you can keep talking by starting a new chat. Please read the guide.</p><button>Start new chat</button>']
+  ])('does not take %s for the maximum-length notice', (_name, html) => {
+    const card = document.createElement('div');
+    card.innerHTML = html;
+    document.body.append(card);
+
+    expect(api.errors()).toEqual([]);
   });
 
   it.each([500, 5000])('rejects a %i-character container before reading its rendered text', length => {

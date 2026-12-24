@@ -1,17 +1,19 @@
 import { appBrand } from './app-brand.js';
+import { conversationIdFromChatUrl } from '../shared/chat-url.js';
 import { registerAgentOutputIpc } from './agent-output-ipc.js';
 import { onChatsAtOnceChange, resumeAutomaticSends } from './chats-at-once.js';
 import { MAX_CHAT_STYLE_CHARS } from '../shared/chat-style.js';
 import { registerWorkspaceTerminalIpc } from './workspace-terminal-ipc.js';
 import { forgetSurfaceTokens } from './mcp/persistent-paths.js';
 import { firefoxAddonUrl } from '../shared/firefox-addon.js';
-import { approvalCardView, requestApprovalAnswer } from './approval-wait.js';
+import { approvalCardView, approvalScopeFor, grantApprovalScope, requestApprovalAnswer, revokeApprovalScope } from './approval-wait.js';
 import { registerDictationIpc } from './dictation.js';
 import { CONNECTOR_SUFFIX_MAX, CONNECTOR_SUFFIX_PATTERN } from '../shared/connector-names.js';
 import { setStopNoticeTranslations } from './stuck-notice.js';
 import { dialogLabel, mainText, setMainTextTranslations } from './main-texts.js';
 import { MAIN_TEXTS } from '../shared/main-texts.js';
 import { MAX_TASK_REQUEST_CHARS } from '../shared/task-progress.js';
+import { MAX_COMPACT_FOCUS_CHARS } from '../shared/handoff.js';
 import { restoreCheckpoint, restoreTurnCheckpoint, turnCheckpointRef } from './checkpoints/index.js';
 import { applyLoginStartup, supportsLoginStartup } from './window-lifecycle.js';
 import { startControlApi, stopControlApi } from './control-api.js';
@@ -37,7 +39,8 @@ import { stageInputAttachment, stageInputAttachments, type AttachmentSource } fr
 import { recordDeliveredInput, recordedInputImage } from './session/input-history.js';
 import { UI_BASE_ZOOM } from './window-layout.js';
 import { paintWindowTheme } from './theme.js';
-import { usageOverview } from './session/usage.js';
+import { reportedUsageLimits, usageOverview } from './session/usage.js';
+import { usageChipState } from '../shared/usage-chip.js';
 import { exportUsageCsv } from './session/usage-export.js';
 import { readProviderUsage } from './provider-usage.js';
 import { inputArgs, deliveryProof, enqueueInput, listInputs, outboxRetainsAttachment, editQueuedInput, sendQueuedInputNow, reorderQueuedInputs, setInputAutomation, configureInputDelivery, pausedBrowserHelpers, cancelFinishInputs, forgetOwnSent, type InputEntry } from './session/input.js';
@@ -52,12 +55,12 @@ import { connectTelegram, disconnectTelegram, onTelegramChange, telegramView, te
 import { DEFAULT_PHONE_PUSH, type PhonePushSettings } from '../shared/phone-push.js';
 import { retryGoalBrowserHelper } from './goal.js';
 import { requestBrowserPreferences } from './browser-preferences.js';
-import { cancelWebChatTitleCheck, readWebChatTitle } from './web-chat-title.js';
+import { cancelWebChatTitleCheck, captureWebChatTitleForRename, readWebChatTitle, renameWebChatTitle } from './web-chat-title.js';
 import { sendDesktopInput, cancelDesktopInput, retryQueuedInputBrowser, retireDesktopOpening } from './session/start-input.js';
 import { isSessionRemoving, withSessionRemoval } from './session/removal.js';
 import { wakeBrowserUrl } from './browser-startup.js';
 import { registerPluginIpc } from './plugins-ipc.js';
-import { deletePet, importPet, loadPetAsset, petLibraryState, setPetEnabled, setPetFavorite } from './pet-library.js';
+import { deletePet, importPet, loadPetAsset, petLibraryState, petPositions, setPetEnabled, setPetFavorite, setPetPosition } from './pet-library.js';
 import { assignChatGroup, chatGroupsState, createChatGroup, deleteChatGroup, forgetChatGroupMember, renameChatGroup } from './chat-groups.js';
 import { petOverlayControlState, refreshPetOverlayActivities, refreshPetOverlayAppearance, setPetOverlayVisible } from './pet-overlay.js';
 import { confirmedPluginSchemas, pluginRefreshPublications, pluginRefreshStatuses, onPluginRefreshChange, pluginRefreshUnreadable, resetPluginRefreshLedger } from './plugin-refresh.js';
@@ -96,13 +99,13 @@ import { UI_LANGUAGES } from '../shared/ui-language.js';
 import { CHATGPT_PROJECT_ID, ENGINEERING_WORKFLOW_MODES, PROJECT_COLORS } from '../shared/projects.js';
 import { chatgptProjectChoices } from './chatgpt-project-catalog.js';
 import { bridgePortSelection } from './bridge-ports.js';
-import { clearAllGoalSwitches, draftTaskPlan, listGoalModels, MODEL_PAGE_SIZE, retireGoalDrafts, goalBackendFor, goalSwitchFor, setGoalSwitchNow, setGoalReplyActiveNow, setGoalObjectiveNow } from './goal.js';
+import { clearAllGoalSwitches, persistMasterGoalStopNow, draftTaskPlan, listGoalModels, MODEL_PAGE_SIZE, retireGoalDrafts, goalBackendFor, goalSwitchFor, setGoalSwitchNow, setGoalReplyActiveNow, setGoalObjectiveNow } from './goal.js';
 import { forgetExposedSurface } from './mcp/server.js';
 import { runningToolActivity } from './mcp/call-context.js';
 import { onBackgroundExecChange, runningExecProcesses, stopExecProcess } from './codex/ownership.js';
 import { keychainNoticeReady } from './keychain-notice.js';
 import { runDiagnostics } from './diagnostics.js';
-import { collectReportFacts, readRecentLog, renderDiagnosticsReport, saveDiagnosticsReport, systemFacts, memoryFacts } from './diagnostics-report.js';
+import { collectReportFacts, readRecentLog, renderDiagnosticsReport, saveDiagnosticsReport, systemFacts, memoryFacts, windowPageFacts } from './diagnostics-report.js';
 import { answerUserRequest, clearProjectNote, getSessionOrNullIfMissing, listSessions, readTurnTraces } from './session/store.js';
 import { deleteSchedule, listScheduleItems, listSchedules, runScheduleNow, safeFailureReason, saveSchedule, scheduleRepeatSchema, setSchedulePaused } from './scheduled-runs.js';
 import { formatLogAsJson, formatLogForClipboard, getLog, logInfo, logWarn, onLog } from './logger.js';
@@ -303,13 +306,16 @@ const settingsPatch = z.object({
     autoSelectSkills: z.boolean().optional(),
     tabsToKeepOpen: z.number().int().min(1).max(50).optional(),
     minimizeToTray: z.boolean(),
+    showTrayIcon: z.boolean().optional(),
     autoConnect: z.boolean(),
     startAtLogin: z.boolean().optional(),
     turnNotifications: z.boolean().optional(),
     sounds: z.boolean().optional(),
     rotateTurnMinutes: z.number().int().min(0).max(120).optional(),
+    idlePageCloseMinutes: z.number().int().min(0).max(1440).optional(),
     rotateStopFallback: z.boolean().optional(),
     localAppUsage: z.boolean().optional(),
+    composerUsageChip: z.boolean().optional(),
     keepAwake: z.boolean().optional(),
     keepScreenAwake: z.boolean().optional(),
     privacyScreenshots: z.boolean(),
@@ -331,6 +337,7 @@ const settingsPatch = z.object({
     advisoryTokens: z.number().int().min(10_000).max(4_000_000),
     limitTokens: z.number().int().min(10_000).max(4_000_000),
     checkWebChatTitles: z.boolean().optional(),
+    renameWebChatTitles: z.boolean().optional(),
     storageLimitGiB: z.number().refine(size => (RECORDING_STORAGE_LIMITS_GIB as readonly number[]).includes(size))
       .transform(size => size as RecordingStorageLimitGiB).optional()
   }),
@@ -360,7 +367,8 @@ const settingsPatch = z.object({
   mcp: z.object({
     instructions: z.string().trim().max(MAX_MCP_INSTRUCTIONS_CHARS),
     persistentUrls: z.boolean().optional(),
-    suppressUnattributedNotices: z.boolean().optional()
+    suppressUnattributedNotices: z.boolean().optional(),
+    browserToolsEnabled: z.boolean().optional()
   }).strict().optional(),
   controlApi: z.object({ enabled: z.boolean(), allowActions: z.boolean().optional() }).strict().optional(),
   projects: z.object({ codeCheckpoints: z.boolean() }).strict().optional(),
@@ -474,7 +482,10 @@ function mergeSettings(current: Config, base: SettingsSnapshot, wanted: Settings
       persistentUrls: pick(current.mcp.persistentUrls === true, base.mcp?.persistentUrls === true, wanted.mcp.persistentUrls ?? current.mcp.persistentUrls === true),
       suppressUnattributedNotices: wanted.mcp.suppressUnattributedNotices === undefined
         ? current.mcp.suppressUnattributedNotices === true
-        : pick(current.mcp.suppressUnattributedNotices === true, base.mcp?.suppressUnattributedNotices === true, wanted.mcp.suppressUnattributedNotices)
+        : pick(current.mcp.suppressUnattributedNotices === true, base.mcp?.suppressUnattributedNotices === true, wanted.mcp.suppressUnattributedNotices),
+      browserToolsEnabled: wanted.mcp.browserToolsEnabled === undefined
+        ? current.mcp.browserToolsEnabled !== false
+        : pick(current.mcp.browserToolsEnabled !== false, base.mcp?.browserToolsEnabled !== false, wanted.mcp.browserToolsEnabled)
     } : current.mcp,
     controlApi,
     projects,
@@ -556,14 +567,17 @@ function mergeSettings(current: Config, base: SettingsSnapshot, wanted: Settings
       autoSelectSkills: pick(current.ui.autoSelectSkills, base.ui.autoSelectSkills, wanted.ui.autoSelectSkills),
       tabsToKeepOpen: pick(current.ui.tabsToKeepOpen, base.ui.tabsToKeepOpen, wanted.ui.tabsToKeepOpen),
       minimizeToTray: pick(current.ui.minimizeToTray, base.ui.minimizeToTray, wanted.ui.minimizeToTray),
+      showTrayIcon: pick(current.ui.showTrayIcon !== false, (base.ui as { showTrayIcon?: boolean }).showTrayIcon !== false, wanted.ui.showTrayIcon ?? current.ui.showTrayIcon !== false),
       autoConnect: pick(current.ui.autoConnect, base.ui.autoConnect, wanted.ui.autoConnect),
       startAtLogin: pick(current.ui.startAtLogin, base.ui.startAtLogin, wanted.ui.startAtLogin),
       turnNotifications: pick(current.ui.turnNotifications, base.ui.turnNotifications, wanted.ui.turnNotifications),
       sounds: pick(current.ui.sounds === true, base.ui.sounds === true, wanted.ui.sounds ?? current.ui.sounds === true),
       rotateTurnMinutes: pick(current.ui.rotateTurnMinutes, base.ui.rotateTurnMinutes, wanted.ui.rotateTurnMinutes),
+      idlePageCloseMinutes: pick(current.ui.idlePageCloseMinutes ?? 0, base.ui.idlePageCloseMinutes ?? 0, wanted.ui.idlePageCloseMinutes ?? 0),
       // On unless false (2.1.49): a missing value is the default, on.
       rotateStopFallback: pick(current.ui.rotateStopFallback !== false, base.ui.rotateStopFallback !== false, wanted.ui.rotateStopFallback ?? current.ui.rotateStopFallback !== false),
       localAppUsage: pick(current.ui.localAppUsage, base.ui.localAppUsage, wanted.ui.localAppUsage),
+      composerUsageChip: pick(current.ui.composerUsageChip === true, base.ui.composerUsageChip === true, wanted.ui.composerUsageChip ?? current.ui.composerUsageChip === true),
       keepAwake: pick(current.ui.keepAwake, base.ui.keepAwake, wanted.ui.keepAwake),
       keepScreenAwake: pick(current.ui.keepScreenAwake, base.ui.keepScreenAwake, wanted.ui.keepScreenAwake),
       privacyScreenshots: pick(
@@ -589,6 +603,11 @@ function mergeSettings(current: Config, base: SettingsSnapshot, wanted: Settings
         current.sessions.checkWebChatTitles ?? false,
         base.sessions.checkWebChatTitles ?? false,
         wanted.sessions.checkWebChatTitles ?? base.sessions.checkWebChatTitles ?? false
+      ),
+      renameWebChatTitles: pick(
+        current.sessions.renameWebChatTitles ?? false,
+        base.sessions.renameWebChatTitles ?? false,
+        wanted.sessions.renameWebChatTitles ?? base.sessions.renameWebChatTitles ?? false
       ),
       storageLimitGiB: pick(current.sessions.storageLimitGiB, base.sessions.storageLimitGiB, wanted.sessions.storageLimitGiB)
     },
@@ -682,7 +701,16 @@ function mergeSettings(current: Config, base: SettingsSnapshot, wanted: Settings
 
 const sessionIdArg = z.object({ id: z.string().min(8).max(64).regex(/^[0-9a-z-]+$/i) });
 /** A chat's own name in the app (#1107): one line, no control characters; null or blank clears it. */
-const sessionNameArg = sessionIdArg.extend({ title: z.string().max(2000).nullable() });
+const webRenameEditArg = sessionIdArg.extend({ editId: z.string().uuid() });
+const sessionNameArg = sessionIdArg.extend({ title: z.string().max(2000).nullable(), editId: z.string().uuid().optional() });
+type WebRenameEdit = {
+  id: string;
+  editId: string;
+  expiresAt: number;
+  baseline: { conversationId: string; title: string; accountKey: string; browser: Config['ui']['chatBrowser'] } | null;
+};
+let webRenameEdit: WebRenameEdit | null = null;
+let webRenameSettingsRevision = 0;
 export function cleanSessionName(title: string | null): string | null {
   const clean = (title ?? '').replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120).trim();
   return clean || null;
@@ -821,7 +849,7 @@ export function personsMessage(entry: InputEntry): boolean {
     (entry.authoredSource ?? 'text') !== 'none';
 }
 
-export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall: () => void): void {
+export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall: () => void, syncTrayVisibility?: () => void): void {
   registerDatabaseIpc(handle);
   registerWorkspaceTerminalIpc(getWindow);
   registerAgentOutputIpc(getWindow);
@@ -873,6 +901,21 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     return buildState();
   });
   handle('usage:get', () => usageOverview());
+  // The composer chip's read: the rows already held, no request to ChatGPT. The decision of what
+  // the chip may show is logged once per change, not once per poll.
+  let chipLogged = '';
+  handle('usage:limits', async () => {
+    const rows = reportedUsageLimits();
+    const state = usageChipState(rows, Date.now());
+    const key = state.kind === 'fresh' ? `fresh:${state.windows.length}` : state.kind;
+    if (key !== chipLogged) {
+      chipLogged = key;
+      logInfo(state.kind === 'fresh' ? `usage chip: showing ${state.windows.length} window(s) from ChatGPT's reading`
+        : state.kind === 'stale' ? 'usage chip: showing only when it was last seen, no percentage, because the reading is older than 10 minutes or its window has reset'
+          : "usage chip: hidden, ChatGPT's page has not reported a percentage window");
+    }
+    return rows;
+  });
   handle('usage:providers', (payload) => readProviderUsage({ fresh: z.object({ fresh: z.boolean() }).parse(payload).fresh }));
   // The page sends only its divisor, so the file's tokens match the page; main reads the numbers.
   handle('usage:export', (payload) => {
@@ -965,9 +1008,20 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
       else if (!config.goal.impulseMinutes && (proposed.goal.impulseMinutes ?? 0) > 0) await cancelFinishInputs(true);
       return proposed;
     }, async (published, previous) => {
-      if (!published.sessions.checkWebChatTitles || published.ui.chatBrowser !== previous.ui.chatBrowser) cancelWebChatTitleCheck();
-      if (previous.ui.finishTool && !published.ui.finishTool) await cancelFinishInputs(false);
-      else if ((previous.goal.impulseMinutes ?? 0) > 0 && !published.goal.impulseMinutes) await cancelFinishInputs(true);
+      try {
+        if (published.sessions.checkWebChatTitles !== previous.sessions.checkWebChatTitles ||
+            published.sessions.renameWebChatTitles !== previous.sessions.renameWebChatTitles ||
+            published.ui.chatBrowser !== previous.ui.chatBrowser) cancelWebChatTitleCheck();
+        if (published.sessions.renameWebChatTitles !== previous.sessions.renameWebChatTitles ||
+            published.ui.chatBrowser !== previous.ui.chatBrowser) {
+          webRenameEdit = null;
+          webRenameSettingsRevision++;
+        }
+        if (previous.ui.finishTool && !published.ui.finishTool) await cancelFinishInputs(false);
+        else if ((previous.goal.impulseMinutes ?? 0) > 0 && !published.goal.impulseMinutes) await cancelFinishInputs(true);
+      } finally {
+        if ((previous.ui.showTrayIcon !== false) !== (published.ui.showTrayIcon !== false)) syncTrayVisibility?.();
+      }
     }, publishBridgePortChange);
     // Renderer palette changes are immediate, so keep OS/Electron-owned chrome in lock-step too.
     // Without this, selecting Dark on macOS left the title bar, menus and file picker in the
@@ -1006,12 +1060,17 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     // governs everything would govern only the chats that never disagreed with it — and a loop
     // somebody wanted stopped would go on running with nowhere obvious to switch it off.
     // Turning it *on* deliberately does not reach into a chat that has said no.
+    let goalStopError: unknown;
     if (before.goal.enabled && !next.goal.enabled) clearAllGoalSwitches();
+    if (!next.goal.enabled) {
+      try { await persistMasterGoalStopNow(); } catch (error) { goalStopError = error instanceof Error ? error : new Error(String(error)); }
+    }
     // Explicit settings changes replace discovery's monotonic snapshot. Otherwise
     // disabled permissions/finish/session tools remain published and no schema change
     // reaches automatic plugin refresh. Cosmetic saves must not invalidate discovery.
     if (before.multiAgent.enabled !== next.multiAgent.enabled || before.sessions.record !== next.sessions.record ||
         before.ui.finishTool !== next.ui.finishTool ||
+        (before.mcp.browserToolsEnabled !== false) !== (next.mcp.browserToolsEnabled !== false) ||
         (before.ui.linuxDesktopEnabled === true) !== (next.ui.linuxDesktopEnabled === true) ||
         JSON.stringify(effectiveCapabilities(before)) !== JSON.stringify(effectiveCapabilities(next))) forgetExposedSurface();
     // Order matters, and it used to be wrong. Pausing the run and withdrawing worker browser
@@ -1041,7 +1100,8 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     // Startup and settings saves use one eligibility rule.
     await step(() => browserExtensionRequired(next) ? startBridge() : stopBridge());
     if (before.ui.chatBrowser !== next.ui.chatBrowser) await step(syncCosBrowser);
-    if (before.capabilities.screen !== next.capabilities.screen || before.capabilities.control !== next.capabilities.control || before.readOnly !== next.readOnly) wakeBrowserWork('browser-control');
+    if (before.capabilities.screen !== next.capabilities.screen || before.capabilities.control !== next.capabilities.control || before.readOnly !== next.readOnly ||
+        (before.mcp.browserToolsEnabled !== false) !== (next.mcp.browserToolsEnabled !== false)) wakeBrowserWork('browser-control');
     // Permissions and the second tunnel id both decide whether the optional Desktop
     // connector should be published. Without this, enabling desktop access or pasting its
     // tunnel id left the connector unpublished until the user happened to reconnect, with
@@ -1088,7 +1148,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
       logInfo('code checkpoints: ' + (next.projects.codeCheckpoints ? 'on' : 'off'));
     }
     // Each of these came after the settings were written; the caller decides how to report it.
-    const lateError = authorityPersistError ?? runtimeError ?? loginStartupError ?? controlApiError ?? null;
+    const lateError = goalStopError ?? authorityPersistError ?? runtimeError ?? loginStartupError ?? controlApiError ?? null;
     if (runtimeError) logWarn(`settings saved, but a later step failed: ${runtimeError instanceof Error ? runtimeError.message : String(runtimeError)}`);
     return { state: await buildState(), lateError };
   };
@@ -1097,7 +1157,17 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     if (lateError) throw lateError;
     return state;
   };
-  handle('settings:save', async payload => saveSettings(settingsSave.parse(payload)));
+  handle('settings:save', async payload => {
+    const parsed = settingsSave.safeParse(payload);
+    if (!parsed.success) {
+      // A refusal the person caused by an out-of-range time is the app's decision; say which field and that the saved value stays.
+      if (parsed.error.issues.some(issue => issue.path.includes('idlePageCloseMinutes'))) {
+        logWarn('settings: refused the idle page closer time because it is not a whole number from 0 to 1440; the saved time is unchanged');
+      }
+      throw parsed.error;
+    }
+    return saveSettings(parsed.data);
+  });
 
   // Settings backup. The file is read and checked in the main process; the renderer sees only a
   // summary and a token, and saved keys never cross to it. Errors are sentences it translates.
@@ -1382,6 +1452,12 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     return { from, fromGroup, groups, summaries };
   });
   handle('pets:list', async () => petLibraryState());
+  handle('pets:positions', async () => petPositions());
+  handle('pets:position', async payload => {
+    const { id, x, y } = z.object({ id: z.string().min(1).max(100), x: z.number().finite(), y: z.number().finite() }).strict().parse(payload);
+    setPetPosition(id, x, y);
+    return null;
+  });
   handle('pets:overlayState', async () => petOverlayControlState());
   handle('pets:overlayVisible', async payload => {
     const { visible } = z.object({ visible: z.boolean() }).strict().parse(payload);
@@ -2001,6 +2077,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     const now = Date.now();
     const facts = await collectReportFacts({ update: updateStatus(), sessions,
       inputs: await listInputs().catch(() => []), now }).catch(() => undefined);
+    const windowPage = await windowPageFacts(getWindow());
     const text = renderDiagnosticsReport({
       app: systemFacts(app), home: app.getPath('home'),
       bridge: await bridgeStatus(), extension: await companionDiagnostics().catch(() => null),
@@ -2013,6 +2090,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
       workerTexts: workers.flatMap(worker => [worker.task ?? '', worker.label ?? '', worker.result ?? '']),
       log: await readRecentLog(),
       memory: memoryFacts(getWindow()),
+      ...(windowPage ? { windowPage } : {}),
       ...(facts ? { facts } : {}),
       now
     });
@@ -2333,7 +2411,10 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     const { id, text, mode } = sessionIdArg.extend({ text: z.string().max(MAX_TASK_REQUEST_CHARS), mode: z.enum(['goal', 'loop']) }).parse(payload);
     return setSessionObjective(id, text, mode);
   });
-  handle('sessions:compact', async (payload) => compactSession(sessionIdArg.parse(payload).id));
+  handle('sessions:compact', async (payload) => {
+    const args = sessionIdArg.extend({ focus: z.string().max(MAX_COMPACT_FOCUS_CHARS).optional() }).parse(payload);
+    return compactSession(args.id, args.focus);
+  });
   handle('sessions:resumeFromHandoff', async (payload) => {
     const input = sessionIdArg.extend({ handoffId: z.string().min(8).max(64).regex(/^[0-9a-z-]+$/i) }).strict().parse(payload);
     return resumeFromSavedSummary(input.id, input.handoffId);
@@ -2426,17 +2507,30 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     return conversationId ? approvalCardView(conversationId) : null;
   });
   handle('sessions:answerApproval', async (payload) => {
-    const { id, cardId, choice } = sessionIdArg.extend({ cardId: z.string().min(8).max(64), choice: z.enum(['allow', 'deny']) })
-      .strict().parse(payload);
+    const { id, cardId, choice, scope } = sessionIdArg.extend({ cardId: z.string().min(8).max(64), choice: z.enum(['allow', 'deny']), scope: z.literal('chat').optional() })
+      .strict().refine(value => value.scope === undefined || value.choice === 'allow').parse(payload);
     const conversationId = (await getSession(id))?.conversationId;
     if (!conversationId) return { ok: false as const, error: 'no_card' as const };
-    const answer = requestApprovalAnswer(conversationId, cardId, choice);
+    // "Allow in this chat" is the person's click on this one card; see grantApprovalScope for what it covers.
+    const answer = scope ? grantApprovalScope(conversationId, cardId, Date.now(), logInfo) : requestApprovalAnswer(conversationId, cardId, choice);
     if (answer.ok) {
-      logInfo(`approval card: the user chose ${choice} in the app for ${conversationId}`);
+      logInfo(`approval card: the user chose ${choice}${scope ? ' for this chat' : ''} in the app for ${conversationId}`);
       notifyBrowserActivity(conversationId);
       return { ok: true as const };
     }
     return answer;
+  });
+
+  // The chat's standing "Allow in this chat" choice, and the one click that ends it (#2393).
+  handle('sessions:approvalScope', async (payload) => {
+    const { id } = sessionIdArg.parse(payload);
+    const conversationId = (await getSession(id))?.conversationId;
+    return conversationId ? approvalScopeFor(conversationId, Date.now(), logInfo) : null;
+  });
+  handle('sessions:revokeApprovalScope', async (payload) => {
+    const { id } = sessionIdArg.parse(payload);
+    const conversationId = (await getSession(id))?.conversationId;
+    return conversationId ? revokeApprovalScope(conversationId, logInfo) : false;
   });
 
   // Selecting a chat in the app selects its tab in the Background chats window (#1249). Only
@@ -2551,8 +2645,13 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
 
   // Search chats by title and by what was said in them (#1107).
   handle('sessions:search', async (payload) => {
-    const { query } = z.object({ query: z.string().max(200) }).parse(payload);
-    return searchSessions(query);
+    // A word search stays at 200 characters; a pasted chat address may carry a longer query string, up to the
+    // parser's own bound (400), and only a text that is exactly one chat address gets that room.
+    const { query, primeOnly } = z.object({
+      query: z.string().max(400).refine(text => text.length <= 200 || conversationIdFromChatUrl(text) !== null),
+      primeOnly: z.boolean().optional()
+    }).strict().parse(payload);
+    return searchSessions(query, undefined, { primeOnly: primeOnly === true });
   });
   // Where a text match is in its chat, so opening the result shows that message.
   handle('sessions:find', async (payload) => {
@@ -2618,13 +2717,52 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     }
     return title === chat.title ? 'match' : 'different';
   });
+  handle('sessions:prepareWebRename', async (payload) => {
+    const { id, editId } = webRenameEditArg.parse(payload);
+    if (!getConfig().sessions.renameWebChatTitles) {
+      logInfo('web chat title: native rename preparation skipped (setting disabled)');
+      return false;
+    }
+    const browser = getConfig().ui.chatBrowser;
+    const revision = webRenameSettingsRevision;
+    const edit: WebRenameEdit = { id, editId, baseline: null, expiresAt: Date.now() + 120_000 };
+    webRenameEdit = edit;
+    void (async () => {
+      const chat = await getSession(id);
+      if (!chat?.conversationId || webRenameEdit !== edit || revision !== webRenameSettingsRevision) return;
+      const proof = await captureWebChatTitleForRename(chat.conversationId);
+      if (proof && webRenameEdit === edit && revision === webRenameSettingsRevision) {
+        edit.baseline = { conversationId: chat.conversationId, ...proof, browser };
+      }
+    })().catch(() => logInfo('web chat title: native rename baseline unavailable'));
+    return true;
+  });
   handle('sessions:rename', async (payload) => {
-    const { id, title } = sessionNameArg.parse(payload);
-    if (!await getSession(id)) throw new Error('Session not found');
+    const { id, title, editId } = sessionNameArg.parse(payload);
+    const edit = webRenameEdit?.id === id && webRenameEdit.editId === editId ? webRenameEdit : null;
+    if (edit) webRenameEdit = null;
+    const baseline = edit && Date.now() < edit.expiresAt ? edit.baseline : null;
+    const revision = webRenameSettingsRevision;
+    const chat = await getSession(id);
+    if (!chat) throw new Error('Session not found');
     const name = cleanSessionName(title);
     if (name) await renameSession(id, name, 'manual');
     else await clearSessionName(id);
     notifyChanged(id);
+    if (name && name !== chat.title && editId) {
+      if (!getConfig().sessions.renameWebChatTitles) {
+        logInfo('web chat title: native rename skipped (setting disabled)');
+      } else if (!baseline || baseline.conversationId !== chat.conversationId ||
+            revision !== webRenameSettingsRevision || baseline.browser !== getConfig().ui.chatBrowser) {
+        logInfo('web chat title: native rename skipped (no current edit baseline)');
+      } else {
+        void renameWebChatTitle(baseline.conversationId, baseline.title, baseline.accountKey, name, async () => {
+          const current = await getSession(id);
+          return revision === webRenameSettingsRevision && current?.conversationId === baseline.conversationId &&
+            current.titleSource === 'manual' && current.title === name;
+        });
+      }
+    }
     return true;
   });
   handle('sessions:delete', async (payload) => {

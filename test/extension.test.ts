@@ -40,18 +40,21 @@ it.each([
   { state: 'terminal', replies: true, reason: 'document-changed' },
   { state: 'duplicate after reply', replies: true, reason: 'document-changed' },
   { state: 'duplicate', replies: false, reason: 'multiple-matching-tabs' },
+  { state: 'rename duplicate', replies: false, reason: 'multiple-matching-tabs' },
+  { state: 'rename absent', replies: false, reason: 'no-matching-tab' },
   { state: 'discarded', replies: false, reason: 'tab-unavailable' },
   { state: 'private only', replies: false, reason: 'no-matching-tab' }
 ])('checks only a uniquely matching live Web title document ($state)', async ({ state, replies, reason }) => {
   const source = readFileSync(new URL('../extension/background.js', import.meta.url), 'utf8');
-  const code = source.slice(source.indexOf('async function checkWebChatTitle('), source.indexOf('async function maintainOnce()'));
+  const code = source.slice(source.indexOf('async function matchingWebChatTabs('), source.indexOf('async function maintainOnce()'));
   const conversationId = '11111111-1111-4111-8111-111111111111';
   const id = '22222222-2222-4222-8222-222222222222';
   const target = { id: 7, status: 'complete', url: 'https://chatgpt.com/c/' + conversationId,
     active: state === 'active', incognito: state === 'private only', discarded: state === 'discarded' };
   const other = { ...target, id: 8, url: 'https://chatgpt.com/c/another-chat', active: !target.active, incognito: false };
   const duplicate = { ...target, id: 9 };
-  const initial = [other, target, ...(state === 'duplicate' ? [duplicate] : [])];
+  const initial = state === 'rename absent' ? [other]
+    : [other, target, ...(['duplicate', 'rename duplicate'].includes(state) ? [duplicate] : [])];
   const terminalDocuments: Record<string, string> = {};
   let reads = 0;
   const query = vi.fn(async ({ active }: { active?: boolean }) => {
@@ -76,7 +79,7 @@ it.each([
     tabDocuments: { '7': 'doc-one' }, tabEpochs: { '7': 1 },
     terminalDocuments, retiredDocuments: {}, tabReply, call
   });
-  await check({ id, conversationId });
+  await check({ id, conversationId, ...(state.startsWith('rename ') ? { rename: { title: 'After' } } : {}) });
   if (replies) {
     expect(tabReply).toHaveBeenCalledExactlyOnceWith(7, { type: 'clf-check-web-chat-title', conversationId }, { documentId: 'doc-one' }, 3000);
   } else {
@@ -88,6 +91,25 @@ it.each([
       ...(reason ? { reason } : {})
     })
   });
+});
+
+it.each([false, true])('checks tab uniqueness at native rename authorization (duplicate=%s)', async duplicate => {
+  const source = backgroundSource;
+  const start = source.indexOf('async web_chat_rename_commit(');
+  const handler = source.slice(start, source.indexOf('  // Only the tab', start));
+  const conversationId = '11111111-1111-4111-8111-111111111111';
+  const page = { tab: 7, documentId: 'document', navigationEpoch: 1 };
+  const tab = { id: page.tab, url: 'https://chatgpt.com/c/' + conversationId, status: 'complete' };
+  const query = vi.fn(async () => [tab, ...(duplicate ? [{ ...tab, id: 8 }] : [])]);
+  const call = vi.fn(async () => ({ ok: true, data: { ok: true } }));
+  const helpers = source.slice(source.indexOf('async function matchingWebChatTabs('), source.indexOf('async function checkWebChatTitle('));
+  const commit = vm.runInNewContext(`${helpers}\n({ ${handler} }).web_chat_rename_commit`, {
+    chrome: { tabs: { query } }, CHATGPT_TAB_URLS: ['https://chatgpt.com/*'],
+    conversationFromUrl, connectionEpoch: 1, ownsDocument: () => true,
+    webChatRenameOwner: { id: 'rename', source: page, intent: 1, conversationId }, call
+  });
+  await expect(commit({ id: 'rename' }, null, page)).resolves.toEqual({ ok: !duplicate });
+  expect(call).toHaveBeenCalledTimes(duplicate ? 0 : 1);
 });
 
 describe('extension release metadata', () => {
@@ -3281,6 +3303,47 @@ describe('app-owned retained tab pool', () => {
   it('retains drafts/unreadable pages and refuses a navigated candidate', async () => {
     const worker = await budget({ safe: n => n !== 3 && n !== 4, changed: 5, retired: true });
     expect(worker.tabsRemove.mock.calls.map(call => call[0])).toEqual([2]);
+  });
+
+  describe('opt-in idle page closer (#2303)', () => {
+    const MIN = 60_000;
+    /** Tabs 1-6 each show one chat of the user's. The app grants all of them; the browser decides what really closes. */
+    async function idleClose(seen: { active?: number; pinned?: number; draft?: number; accessedMinutesAgo: Record<number, number>; listed?: number[] }) {
+      const tabs = [1, 2, 3, 4, 5, 6].map(n => ({ id: n, windowId: 7, url: `https://chatgpt.com/c/${id(n)}`, active: n === seen.active,
+        pinned: n === seen.pinned, lastAccessed: Date.now() - (seen.accessedMinutesAgo[n] ?? 600) * MIN }));
+      const granted = [1, 2, 3, 4, 5, 6].map(id);
+      const listed = (seen.listed ?? [1, 2, 3, 4, 5, 6]).map(id);
+      const worker = loadWorker({
+        local: new FakeStorageArea({ port: 8765, token: 'paired-token' }),
+        session: new FakeStorageArea({ tabDocuments: Object.fromEntries(tabs.map(tab => [tab.id, `doc-${tab.id}`])), tabEpochs: Object.fromEntries(tabs.map(tab => [tab.id, 0])) }),
+        fetch: async input => response(200, new URL(input).pathname === '/hello' ? { app: 'chat-on-steroids', paired: true } : {
+          ok: true, repairs: [], idleCloseAfterMs: 5 * MIN, userIdleCloseAfterMs: 30 * MIN, userIdleConversations: listed,
+          managedConversations: [], nonDiscardableConversations: [], closableConversations: granted
+        }),
+        tabsQuery: async () => tabs,
+        windowsGet: async () => ({ focused: true }),
+        tabsGet: async n => tabs.find(tab => tab.id === n)!,
+        tabsSendMessage: async n => ({ safe: n !== seen.draft, navigationEpoch: 0, conversationId: tabs.find(tab => tab.id === n)!.url.split('/c/')[1] })
+      });
+      await worker.fireAlarm();
+      return worker.tabsRemove.mock.calls.map(call => call[0]).sort();
+    }
+
+    it('closes a granted page nobody looked at for the chosen time', async () => {
+      expect(await idleClose({ accessedMinutesAgo: {} })).toEqual([1, 2, 3, 4, 5, 6]);
+    });
+    it('keeps the page the person is looking at', async () => {
+      expect(await idleClose({ active: 3, accessedMinutesAgo: {} })).toEqual([1, 2, 4, 5, 6]);
+    });
+    it('keeps a page the person read within the chosen time, not only within five minutes', async () => {
+      expect(await idleClose({ accessedMinutesAgo: { 2: 10, 4: 29 } })).toEqual([1, 3, 5, 6]);
+    });
+    it('keeps a pinned tab, and a page with an unsent draft or a generation the page itself reports', async () => {
+      expect(await idleClose({ pinned: 2, draft: 5, accessedMinutesAgo: {} })).toEqual([1, 3, 4, 6]);
+    });
+    it('applies the longer read veto only to the chats the app listed as idle ones, keeping five minutes for the rest', async () => {
+      expect(await idleClose({ accessedMinutesAgo: { 2: 10, 4: 10 }, listed: [2] })).toEqual([1, 3, 4, 5, 6]);
+    });
   });
 });
 

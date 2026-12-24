@@ -7,6 +7,7 @@
 
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { promises as fs } from 'node:fs';
+import { failNextFsCall } from './fs-fault.js';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { clickFinishedChatNotification } from '../src/main/finished-notification-click.js';
@@ -396,7 +397,13 @@ it('does not expose a local filesystem path to the Scheduled page when Run now p
     await call('schedules:save', { sessionId: session.id, text: 'Check the queue', repeat: { kind: 'hours', every: 1 }, until: null });
     const privatePath = path.join(dir, 'state', 'scheduled-runs.json');
     const failure = Object.assign(new Error(`rename '${privatePath}.tmp' -> '${privatePath}'`), { code: 'EIO' });
-    const rename = vi.spyOn(fs, 'rename').mockRejectedValueOnce(failure);
+    // Only the schedule store's own write fails: any other rename in the process must not take the failure.
+    const rename = failNextFsCall(fs, 'rename', args => String(args[1]) === privatePath, failure);
+    // An unrelated rename right after the spy is installed: the old `mockRejectedValueOnce` gave it the failure.
+    const from = path.join(dir, 'unrelated-from.tmp'), to = path.join(dir, 'unrelated-to.tmp');
+    await fs.writeFile(from, 'unrelated');
+    await fs.rename(from, to);
+    await fs.rm(to, { force: true });
     const result = await call('schedules:runNow', { sessionId: session.id });
     rename.mockRestore();
 
@@ -414,7 +421,12 @@ it('keeps the translated scheduled-state read error at the IPC boundary without 
   const call = (name: string, payload?: unknown) => handlers.get(name)!(null, payload) as Promise<any>;
   const privatePath = path.join(dir, 'state', 'scheduled-runs.json');
   const failure = Object.assign(new Error(`read '${privatePath}'`), { code: 'EIO' });
-  const read = vi.spyOn(fs, 'readFile').mockRejectedValueOnce(failure);
+  const read = failNextFsCall(fs, 'readFile', args => String(args[0]) === privatePath, failure);
+  // An unrelated read right after the spy is installed: the old `mockRejectedValueOnce` gave it the failure.
+  const unrelated = path.join(dir, 'unrelated-read.tmp');
+  await fs.writeFile(unrelated, 'unrelated');
+  expect(await fs.readFile(unrelated, 'utf8')).toBe('unrelated');
+  await fs.rm(unrelated, { force: true });
   const result = await call('schedules:get', { sessionId: 'scheduled-read-error' });
   read.mockRestore();
 
@@ -1291,7 +1303,7 @@ describe('turning multi-agent mode off', () => {
     const reply = await save(settings({ record: false, multiAgent: false }));
     expect(reply.ok, reply.error).toBe(true);
     expect(await readDurable<any>('ipc-swarm')).toMatchObject({
-      version: 7,
+      version: 8,
       runId: null,
       primeConversationId: null,
       agents: [],
@@ -1586,6 +1598,18 @@ describe('settings writes from more than one UI', () => {
       expect(JSON.stringify(response)).not.toContain('synthetic-active-key');
     } finally { retired.mockRestore(); }
   });
+  it('persists browser tool exposure and preserves it through older settings forms', async () => {
+    const base = defaultConfig(); await saveConfig(base);
+    expect((await save({ ...base, mcp: { ...base.mcp, browserToolsEnabled: false } }, base)).ok).toBe(true);
+    expect(getConfig().mcp.browserToolsEnabled).toBe(false);
+    const { browserToolsEnabled: _, ...legacyMcp } = base.mcp;
+    const legacy = { ...base, mcp: legacyMcp };
+    expect((await save({ ...legacy, ui: { ...legacy.ui, minimizeToTray: !legacy.ui.minimizeToTray } }, legacy)).ok).toBe(true);
+    expect(getConfig().mcp.browserToolsEnabled).toBe(false);
+    const current = getConfig();
+    expect((await save({ ...current, mcp: { ...current.mcp, browserToolsEnabled: true } }, current)).ok).toBe(true);
+    expect(getConfig().mcp.browserToolsEnabled).toBe(true);
+  });
   it('persists unattributed notice suppression and preserves it through older settings forms', async () => {
     const base = defaultConfig(); await saveConfig(base);
     expect((await save({ ...base, mcp: { ...base.mcp, suppressUnattributedNotices: true } }, base)).ok).toBe(true);
@@ -1603,19 +1627,35 @@ describe('settings writes from more than one UI', () => {
     const base = defaultConfig(); await saveConfig(base);
     const wanted = { ...base, mcp: { instructions: 'Use the approved project only.' }, ui: { ...base.ui, browserOnly: true } };
     expect((await save(wanted, base)).ok).toBe(true);
-    expect(JSON.parse(await fs.readFile(path.join(dir, 'config.json'), 'utf8')).mcp).toEqual({ ...wanted.mcp, persistentUrls: false, suppressUnattributedNotices: false });
+    expect(JSON.parse(await fs.readFile(path.join(dir, 'config.json'), 'utf8')).mcp).toEqual({ ...wanted.mcp, persistentUrls: false, suppressUnattributedNotices: false, browserToolsEnabled: true });
     expect(getConfig().ui.browserOnly).toBe(true);
     expect((await save({ ...base, ui: { ...base.ui, minimizeToTray: !base.ui.minimizeToTray } }, base)).ok).toBe(true);
-    expect(getConfig().mcp).toEqual({ ...wanted.mcp, persistentUrls: false, suppressUnattributedNotices: false });
+    expect(getConfig().mcp).toEqual({ ...wanted.mcp, persistentUrls: false, suppressUnattributedNotices: false, browserToolsEnabled: true });
     expect(getConfig().ui.browserOnly).toBe(true);
     const legacy = { ...base } as any; delete legacy.mcp;
     expect((await save(legacy, legacy)).ok).toBe(true);
-    expect(getConfig().mcp).toEqual({ ...wanted.mcp, persistentUrls: false, suppressUnattributedNotices: false });
+    expect(getConfig().mcp).toEqual({ ...wanted.mcp, persistentUrls: false, suppressUnattributedNotices: false, browserToolsEnabled: true });
     const current = getConfig();
     expect((await save({ ...current, mcp: { instructions: '' } }, current)).ok).toBe(true);
     expect(getConfig().mcp.instructions).toBe('');
     expect((await save({ ...current, mcp: { instructions: 'x'.repeat(4001) } }, current)).ok).toBe(false);
     expect(getConfig().mcp.instructions).toBe('');
+  });
+  it('reports a failed master Off write without skipping the remaining settings steps', async () => {
+    const base = { ...getConfig(), goal: { ...getConfig().goal, enabled: true } };
+    await saveConfig(base);
+    const stop = vi.spyOn(await import('../src/main/goal.js'), 'persistMasterGoalStopNow').mockRejectedValue(new Error('Off write failed'));
+    const start = vi.spyOn(await import('../src/main/control-api.js'), 'startControlApi').mockResolvedValue(undefined);
+    try {
+      expect(await save({ ...base, goal: { ...base.goal, enabled: false }, controlApi: { enabled: true } }, base))
+        .toMatchObject({ ok: false, error: 'Off write failed' });
+      expect(start).toHaveBeenCalledOnce();
+      expect(getConfig().goal.enabled).toBe(false);
+      expect(await save(getConfig(), getConfig())).toMatchObject({ ok: false, error: 'Off write failed' });
+      expect(stop).toHaveBeenCalledTimes(2);
+      stop.mockResolvedValue(undefined);
+      expect((await save(getConfig(), getConfig())).ok).toBe(true);
+    } finally { stop.mockRestore(); start.mockRestore(); }
   });
   it('starts and stops the local control API only when its switch changes, and keeps it through stale saves', async () => {
     const controlApi = await import('../src/main/control-api.js');
@@ -1854,6 +1894,49 @@ describe('settings writes from more than one UI', () => {
     expect(reply.ok, reply.error).toBe(true);
     expect(getConfig().ui.minimizeToTray).toBe(!base.ui.minimizeToTray);
     expect(getConfig().multiAgent.recoverAgentTabs).toBe(false);
+  });
+
+  it('saves the idle page closer time, and keeps a newer one across an unrelated stale renderer save (#2303)', async () => {
+    const base = defaultConfig();
+    await saveConfig(base);
+    const chosen = await save({ ...base, ui: { ...base.ui, idlePageCloseMinutes: 60 } }, base);
+    expect(chosen.ok, chosen.error).toBe(true);
+    expect(getConfig().ui.idlePageCloseMinutes).toBe(60);
+
+    const stale = await save({ ...base, ui: { ...base.ui, minimizeToTray: !base.ui.minimizeToTray } }, base);
+    expect(stale.ok, stale.error).toBe(true);
+    expect(getConfig().ui.idlePageCloseMinutes).toBe(60);
+
+    const { getLog } = await import('../src/main/logger.js');
+    const before = getLog().filter(entry => entry.message.includes('idle page closer time')).length;
+    const bad = await save({ ...base, ui: { ...base.ui, idlePageCloseMinutes: 5000 } }, base);
+    expect(bad.ok).toBe(false);
+    expect(getConfig().ui.idlePageCloseMinutes).toBe(60);
+    const refusals = getLog().filter(entry => entry.message.includes('idle page closer time'));
+    expect(refusals.length - before).toBe(1);
+    expect(refusals.at(-1)!.message).toMatch(/refused.*0 to 1440.*unchanged/);
+  });
+
+  it('round-trips showTrayIcon through settings save and invokes syncTrayVisibility on change', async () => {
+    let synced = 0;
+    registerIpc(() => currentWindow as any, () => { quitToInstallCalls += 1; }, () => { synced += 1; });
+    const base = defaultConfig();
+    await saveConfig(base);
+    expect(getConfig().ui.showTrayIcon).toBe(true);
+
+    const changed = await save({ ...base, ui: { ...base.ui, showTrayIcon: false } }, base);
+    expect(changed.ok).toBe(true);
+    expect(getConfig().ui.showTrayIcon).toBe(false);
+    expect(synced).toBe(1);
+
+    const unchanged = await save({ ...base, ui: { ...base.ui, showTrayIcon: false } }, { ...base, ui: { ...base.ui, showTrayIcon: false } });
+    expect(unchanged.ok).toBe(true);
+    expect(synced).toBe(1);
+
+    const restored = await save({ ...base, ui: { ...base.ui, showTrayIcon: true } }, { ...base, ui: { ...base.ui, showTrayIcon: false } });
+    expect(restored.ok).toBe(true);
+    expect(getConfig().ui.showTrayIcon).toBe(true);
+    expect(synced).toBe(2);
   });
 });
 
@@ -3315,6 +3398,24 @@ it.runIf(process.platform !== 'win32')('writes through a symlink chosen in the s
   expect(getLog().at(-1)).toMatchObject({ level: 'warn', message: 'code save: refused, the chosen file could not be resolved (ENOENT)' });
 });
 
+it('answers the composer chip with the held ChatGPT rows and logs each change of what it may show once', async () => {
+  const { getLog } = await import('../src/main/logger.js');
+  const { observeUsage } = await import('../src/main/session/usage.js');
+  const chipLines = (from: number) => getLog().slice(from).filter(entry => entry.message.startsWith('usage chip:')).map(entry => entry.message);
+  const start = getLog().length;
+  const read = async () => (await handlers.get('usage:limits')!(null, undefined) as { ok: true; data: unknown[] }).data;
+  observeUsage([], Date.now());
+  expect(await read()).toEqual([]);
+  await read();
+  observeUsage([{ model: 'Codex', scope: 'codex', remaining: null, remainingPercent: 60, resetAt: Date.now() + 3_600_000, windowSeconds: 18000 }], Date.now());
+  expect(await read()).toEqual([expect.objectContaining({ model: 'Codex', remainingPercent: 60 })]);
+  await read();
+  expect(chipLines(start)).toEqual([
+    "usage chip: hidden, ChatGPT's page has not reported a percentage window",
+    "usage chip: showing 1 window(s) from ChatGPT's reading"
+  ]);
+});
+
 it('refuses a usage export without a positive, finite divisor, and logs why', async () => {
   const { getLog } = await import('../src/main/logger.js');
   const dialogs = vi.mocked(dialog.showSaveDialog).mock.calls.length;
@@ -3504,6 +3605,142 @@ it('loads the Web title check as opt-in and preserves it when an older settings 
     expect(getConfig().sessions.checkWebChatTitles).toBe(false);
     expect(await action(null, { id: 'unknown-session' })).toEqual({ ok: true, data: 'unavailable' });
   } finally {
+    await saveConfig(prior);
+  }
+});
+
+it('bases an opted-in native rename on the Web title confirmed when editing began', async () => {
+  const prior = getConfig();
+  const webTitle = await import('../src/main/web-chat-title.js');
+  const store = await import('../src/main/session/store.js');
+  const conversationId = '11111111-2222-4333-8444-555555555555';
+  const session = await createSession({ conversationId, title: 'Provisional local title' });
+  const editId = 'bbbbbbbb-2222-4333-8444-555555555555';
+  const prepare = () => handlers.get('sessions:prepareWebRename')!(null, { id: session.id, editId });
+  const rename = (title: string | null) => handlers.get('sessions:rename')!(null, { id: session.id, title, editId });
+  const offer = () => vi.waitFor(() => {
+    const offered = webTitle.offerWebChatTitleCheck('browser');
+    expect(offered).toBeDefined();
+    return offered!;
+  }, { timeout: 5_000 });
+  const logger = await import('../src/main/logger.js');
+  const info = vi.spyOn(logger, 'logInfo');
+  try {
+    await saveConfig({ ...prior, sessions: { ...prior.sessions, checkWebChatTitles: true, renameWebChatTitles: false } });
+    expect(await prepare()).toMatchObject({ ok: true, data: false });
+    expect(info).toHaveBeenCalledWith('web chat title: native rename preparation skipped (setting disabled)');
+    expect(await rename('First manual title')).toMatchObject({ ok: true });
+    expect(webTitle.offerWebChatTitleCheck('browser')).toBeUndefined();
+    await saveConfig({ ...getConfig(), sessions: { ...getConfig().sessions, renameWebChatTitles: true } });
+    expect(await prepare()).toMatchObject({ ok: true, data: true });
+    const snapshot = await offer();
+    expect(snapshot.rename).toBeUndefined();
+    const accountKey = 'a'.repeat(64);
+    expect(snapshot.accountProof).toBe(true);
+    expect(webTitle.acceptWebChatTitle('browser', { id: snapshot.id, conversationId, title: 'Actual Web title', accountKey })).toBe(true);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(await rename('New manual title')).toMatchObject({ ok: true });
+    expect(await store.getSession(session.id)).toMatchObject({ title: 'New manual title' });
+    const job = await offer();
+    expect(job).toMatchObject({ conversationId, rename: { expectedTitle: 'Actual Web title', title: 'New manual title', accountKey } });
+    expect(await rename(null)).toMatchObject({ ok: true });
+    await expect(webTitle.authorizeWebChatRename('browser', { id: job.id, conversationId, commit: true })).resolves.toBe(false);
+    expect(webTitle.acceptWebChatTitle('browser', { id: job.id, conversationId, title: null })).toBe(true);
+
+    expect(await prepare()).toMatchObject({ ok: true, data: true });
+    const lateSnapshot = await offer();
+    expect(await rename('Saved before Web confirmed')).toMatchObject({ ok: true });
+    expect(webTitle.acceptWebChatTitle('browser', { id: lateSnapshot.id, conversationId, title: 'Late Web title', accountKey })).toBe(true);
+    await Promise.resolve();
+    expect(webTitle.offerWebChatTitleCheck('browser')).toBeUndefined();
+    expect(await store.getSession(session.id)).toMatchObject({ title: 'Saved before Web confirmed' });
+
+    expect(await prepare()).toMatchObject({ ok: true, data: true });
+    const expiring = await offer();
+    expect(webTitle.acceptWebChatTitle('browser', { id: expiring.id, conversationId, title: 'Web title', accountKey })).toBe(true);
+    await Promise.resolve();
+    await Promise.resolve();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(Date.now() + 120_000);
+      expect(await rename('Saved after baseline expiry')).toMatchObject({ ok: true });
+      expect(webTitle.offerWebChatTitleCheck('browser')).toBeUndefined();
+      expect(await store.getSession(session.id)).toMatchObject({ title: 'Saved after baseline expiry' });
+    } finally { vi.useRealTimers(); }
+
+    expect(await prepare()).toMatchObject({ ok: true, data: true });
+    const rebound = await offer();
+    expect(webTitle.acceptWebChatTitle('browser', { id: rebound.id, conversationId, title: 'Web title', accountKey })).toBe(true);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(await rename('Saved before rebinding')).toMatchObject({ ok: true });
+    const oldJob = await offer();
+    expect(oldJob.rename?.title).toBe('Saved before rebinding');
+    const successor = 'cccccccc-2222-4333-8444-555555555555';
+    expect(await rebindSession(session.id, conversationId, successor)).toBe(true);
+    await expect(webTitle.authorizeWebChatRename('browser', { id: oldJob.id, conversationId, commit: true })).resolves.toBe(false);
+    expect(await store.getSession(session.id)).toMatchObject({ conversationId: successor, title: 'Saved before rebinding' });
+  } finally {
+    info.mockRestore();
+    webTitle.cancelWebChatTitleCheck();
+    await saveConfig(prior);
+  }
+});
+
+it.each(['setting', 'browser'] as const)('invalidates native rename when the %s changes', async changed => {
+  const prior = getConfig();
+  const webTitle = await import('../src/main/web-chat-title.js');
+  const { getSession } = await import('../src/main/session/store.js');
+  const logger = await import('../src/main/logger.js');
+  const info = vi.spyOn(logger, 'logInfo');
+  const conversationId = '11111111-2222-4333-8444-555555555555';
+  const accountKey = 'a'.repeat(64);
+  const session = await createSession({ conversationId, title: 'Local' });
+  const editId = 'bbbbbbbb-2222-4333-8444-555555555555';
+  const enabled = { ...prior, ui: { ...prior.ui, chatBrowser: 'cos' as const },
+    sessions: { ...prior.sessions, renameWebChatTitles: true } };
+  const prepare = async () => {
+    expect(await handlers.get('sessions:prepareWebRename')!(null, { id: session.id, editId }))
+      .toMatchObject({ ok: true, data: true });
+    const snapshot = await vi.waitFor(() => {
+      const offered = webTitle.offerWebChatTitleCheck('browser');
+      expect(offered?.accountProof).toBe(true);
+      return offered!;
+    }, { timeout: 5_000 });
+    expect(webTitle.acceptWebChatTitle('browser', { id: snapshot.id, conversationId, title: 'Web', accountKey })).toBe(true);
+    await Promise.resolve();
+  };
+  const rename = (title: string) => handlers.get('sessions:rename')!(null, { id: session.id, title, editId });
+  const change = async () => {
+    const current = getConfig();
+    const next = changed === 'setting'
+      ? { ...current, sessions: { ...current.sessions, renameWebChatTitles: false } }
+      : { ...current, ui: { ...current.ui, chatBrowser: 'chrome' as const } };
+    expect(await save(next, current)).toMatchObject({ ok: true });
+  };
+  try {
+    await saveConfig(enabled);
+    await prepare();
+    await change();
+    expect(await rename('Local after invalidation')).toMatchObject({ ok: true });
+    expect(await getSession(session.id)).toMatchObject({ title: 'Local after invalidation' });
+    expect(webTitle.offerWebChatTitleCheck('browser')).toBeUndefined();
+    expect(info).toHaveBeenCalledWith(changed === 'setting'
+      ? 'web chat title: native rename skipped (setting disabled)'
+      : 'web chat title: native rename skipped (no current edit baseline)');
+
+    await saveConfig(enabled);
+    await prepare();
+    expect(await rename('Local while offer is pending')).toMatchObject({ ok: true });
+    const job = webTitle.offerWebChatTitleCheck('browser');
+    expect(job?.rename).toMatchObject({ title: 'Local while offer is pending' });
+    await change();
+    await expect(webTitle.authorizeWebChatRename('browser', { id: job!.id, conversationId, commit: true })).resolves.toBe(false);
+    expect(webTitle.offerWebChatTitleCheck('browser')).toBeUndefined();
+  } finally {
+    info.mockRestore();
+    webTitle.cancelWebChatTitleCheck();
     await saveConfig(prior);
   }
 });
@@ -3739,7 +3976,7 @@ describe('settings backup over IPC', () => {
     } finally { read.mockRestore(); }
   });
 
-  it('finishes an import whose settings were saved even when a later step of the save fails, and says what failed', async () => {
+  it.each([false, true])('finishes an import after a later step fails (master Off=%s)', async masterOff => {
     const { setSecret, clearSecret, getSecret } = await import('../src/main/secrets.js');
     const controlApi = await import('../src/main/control-api.js');
     await setUp('dark', tunnelA, false);
@@ -3750,14 +3987,18 @@ describe('settings backup over IPC', () => {
     await clearSecret('openaiApiKey');
     await setUp('light', tunnelA, false);
     await saveConfig({ ...getConfig(), controlApi: { enabled: false, allowActions: false }, ui: { ...getConfig().ui, language: 'en' } });
+    if (masterOff) await saveConfig({ ...getConfig(), goal: { ...getConfig().goal, enabled: true } });
+    const stop = vi.spyOn(await import('../src/main/goal.js'), 'persistMasterGoalStopNow');
+    if (masterOff) stop.mockRejectedValue(new Error('Off write failed'));
     const start = vi.spyOn(controlApi, 'startControlApi').mockRejectedValue(new Error('control API could not start'));
     try {
       const picked = await pick(file);
       const applied = await apply({ token: picked.data.token, includeKeys: true, passphrase: 'correct horse battery' });
-      expect(applied).toMatchObject({ ok: true, data: { keyCount: 1, warnings: ['control API could not start'] } });
+      expect(applied).toMatchObject({ ok: true, data: { keyCount: 1, warnings: [masterOff ? 'Off write failed' : 'control API could not start'] } });
+      expect(start).toHaveBeenCalledOnce();
       expect(getConfig()).toMatchObject({ controlApi: { enabled: true }, ui: { theme: 'dark', language: 'de' } });
       expect(await getSecret('openaiApiKey')).toBe(key);
-    } finally { start.mockRestore(); await saveConfig({ ...getConfig(), controlApi: { enabled: false, allowActions: false } }); }
+    } finally { stop.mockRestore(); start.mockRestore(); await saveConfig({ ...getConfig(), controlApi: { enabled: false, allowActions: false } }); }
   });
 
   it('puts back a switch that was never changed when the backup was made', async () => {
@@ -4334,4 +4575,15 @@ it('checks a group assignment against the project after a queued chat move compl
     expect(await assigning).toEqual({ ok: false, error: "This chat is not in that group's project" });
     expect((await groups.chatGroupsState()).members[chat.id]).toBe(newGroup.id);
   } finally { release(); await moving; await assigning; pause.mockRestore(); }
+});
+
+it('admits a pasted ChatGPT chat address longer than a word search may be, and still refuses a long word search (#1989)', async () => {
+  const conversation = '88888888-aaaa-4bbb-8ccc-888888888888';
+  const session = await createSession({ conversationId: conversation, title: 'Addressed chat' });
+  const search = (query: string) => handlers.get('sessions:search')!(null, { query }) as Promise<any>;
+  const address = `https://chatgpt.com/c/${conversation}?x=${'a'.repeat(150)}`;
+  expect(address.length).toBeGreaterThan(200);
+  expect((await search(address)).data.results.map((result: { id: string }) => result.id)).toEqual([session.id]);
+  expect(await search('word '.repeat(41))).toMatchObject({ ok: false });
+  expect(await search(`${address}${'a'.repeat(300)}`)).toMatchObject({ ok: false });
 });

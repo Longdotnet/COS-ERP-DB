@@ -1,9 +1,12 @@
 import { z } from 'zod';
+import { getConfig } from '../../main/config.js';
 import { currentCall, emptyEvidence, type CallContext } from '../../main/mcp/call-context.js';
 import { fail, failIdentity, type SurfaceRegistrar, type ToolAnnotations, type ToolResult } from '../../main/mcp/kernel.js';
 import { toolDeclaration } from '../../main/mcp/tool-declarations.js';
 import type { WebAutomationOutputSpec, WebAutomationRunView, WebAutomationStep } from '../web-automation/contracts.js';
 import { cancelWebAutomation, completeWebAutomation, continueWebAutomation, diagnoseWebAutomation, findWebAutomation, getWebAutomation, queueWebAutomation, resumeWebAutomation, startWebAutomation, takeOverWebAutomation, waitWebAutomation, watchWebAutomation } from '../web-automation/runtime.js';
+
+const browserToolsDisabled = 'TOOL_DISABLED: CoS browser MCP tools are disabled in Settings.';
 
 const tabId = z.string().regex(/^[a-f\d-]{36}:\d+$/i);
 const browserId = z.string().uuid();
@@ -147,12 +150,14 @@ function detachedParent(parent: CallContext): CallContext {
 type BrowserOperatorInput = z.infer<typeof schema>;
 
 async function runBrowserOperator(reg: SurfaceRegistrar, input: BrowserOperatorInput, toolName: 'browser_operator' | 'web_automation'): Promise<ToolResult> {
+  if (getConfig().mcp.browserToolsEnabled === false) return fail(browserToolsDisabled);
   const parent = currentCall();
   const ownerSessionId = parent?.caller.sessionId;
   if (!parent || !ownerSessionId) {
     return failIdentity('WEB_AUTOMATION_IDENTITY_REQUIRED: an exact local session is required for a resumable browser run. No browser operation ran.');
   }
-  const invoke = (name: string, args: Record<string, unknown>) => reg.invokeNested(name, args, parent);
+  const invoke = (name: string, args: Record<string, unknown>) => getConfig().mcp.browserToolsEnabled === false
+    ? Promise.resolve(fail(browserToolsDisabled)) : reg.invokeNested(name, args, parent);
   try {
     if (input.action === 'run') {
       const payload = parseItem(input.item!, runPayload);
@@ -177,7 +182,8 @@ async function runBrowserOperator(reg: SurfaceRegistrar, input: BrowserOperatorI
       const payload = parseItem(input.item!, continuePayload);
       if (payload.async) {
         const backgroundParent = detachedParent(parent);
-        const backgroundInvoke = (name: string, args: Record<string, unknown>) => reg.invokeNested(name, args, backgroundParent);
+        const backgroundInvoke = (name: string, args: Record<string, unknown>) => getConfig().mcp.browserToolsEnabled === false
+          ? Promise.resolve(fail(browserToolsDisabled)) : reg.invokeNested(name, args, backgroundParent);
         return result(await queueWebAutomation(input.runId!, ownerSessionId, payload.steps as WebAutomationStep[], backgroundInvoke));
       }
       return result(await continueWebAutomation(input.runId!, ownerSessionId, payload.steps as WebAutomationStep[], invoke));
@@ -195,7 +201,7 @@ async function runBrowserOperator(reg: SurfaceRegistrar, input: BrowserOperatorI
 }
 
 export function registerWebAutomationTool(reg: SurfaceRegistrar): void {
-  if (!(reg.exposedCaps.screen && reg.exposedCaps.control)) return;
+  if (getConfig().mcp.browserToolsEnabled === false || !(reg.exposedCaps.screen && reg.exposedCaps.control)) return;
   const annotations = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true } as ToolAnnotations;
   reg.register('browser_operator', toolDeclaration('browser_operator', () => ({
     title: 'Adaptive Browser Operator',

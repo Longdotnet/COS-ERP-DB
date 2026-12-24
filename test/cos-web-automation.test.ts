@@ -8,6 +8,7 @@ import type { Capabilities } from '../src/shared/types.js';
 import { capabilityTools } from '../src/shared/types.js';
 import { flushDurable, initDurableStore, readDurable, resetDurableForTests } from '../src/main/durable.js';
 import { desktopToolNames } from '../src/main/mcp/surfaces.js';
+import { getConfig } from '../src/main/config.js';
 import { registerWebAutomationTool } from '../src/cos-erp-db/mcp/web-automation-tool.js';
 import {
   cancelWebAutomation,
@@ -1696,6 +1697,37 @@ describe('COS local web automation runtime', () => {
 });
 
 describe('COS Desktop exposure', () => {
+  it('hides both fork browser aliases and refuses cached handlers when browser tools are disabled', async () => {
+    const config = getConfig();
+    const previous = config.mcp;
+    const handlers = new Map<string, (input: any) => Promise<ToolResult>>();
+    const invokeNested = vi.fn();
+    const register = vi.fn((name: string, _declaration: unknown, handler: (input: any) => Promise<ToolResult>) => {
+      handlers.set(name, handler);
+    });
+    const reg = { exposedCaps: caps({ screen: true, control: true }), register, invokeNested } as unknown as SurfaceRegistrar;
+    try {
+      config.mcp = { ...previous, browserToolsEnabled: true };
+      registerWebAutomationTool(reg);
+      expect(handlers.has('browser_operator')).toBe(true);
+      expect(handlers.has('web_automation')).toBe(true);
+      register.mockClear();
+      config.mcp = { ...previous, browserToolsEnabled: false };
+      registerWebAutomationTool(reg);
+      expect(register).not.toHaveBeenCalled();
+      expect(desktopToolNames(caps({ screen: true, control: true }), 'linux')).not.toContain('browser_operator');
+      expect(desktopToolNames(caps({ screen: true, control: true }), 'linux')).not.toContain('web_automation');
+      for (const handler of handlers.values()) {
+        const response = await handler({ action: 'run', item: '{}' });
+        expect(response.isError).toBe(true);
+        expect(response.content[0]).toMatchObject({ type: 'text', text: expect.stringContaining('TOOL_DISABLED') });
+      }
+      expect(invokeNested).not.toHaveBeenCalled();
+    } finally {
+      config.mcp = previous;
+    }
+  });
+
   it('routes the model-facing tool through nested Desktop browser owners with the same session proof', async () => {
     const browser = browserFixture();
     const registrations = new Map<string, { config: any; handler: (input: any) => Promise<ToolResult> }>();

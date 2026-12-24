@@ -1,12 +1,15 @@
 import { desktopCapturer, screen } from 'electron';
 import { z } from 'zod';
+import { getConfig } from '../../main/config.js';
 import { currentCall } from '../../main/mcp/call-context.js';
-import { failIdentity, type SurfaceRegistrar, type ToolAnnotations, type ToolResult } from '../../main/mcp/kernel.js';
+import { fail, failIdentity, type SurfaceRegistrar, type ToolAnnotations, type ToolResult } from '../../main/mcp/kernel.js';
 import { toolDeclaration } from '../../main/mcp/tool-declarations.js';
 import { readEvents } from '../../main/session/store.js';
 import { listInputs } from '../../main/session/input.js';
 import { stageInputAttachment } from '../../main/session/input-attachments.js';
 import { authorizeGeneratedBrowserFile } from '../browser-files/authorized-files.js';
+
+const browserToolsDisabled = 'TOOL_DISABLED: CoS browser MCP tools are disabled in Settings.';
 
 const schema = z.object({ action: z.enum(['list', 'capture_screen']) }).strict();
 
@@ -39,20 +42,25 @@ async function recordedFileRefs(sessionId: string) {
 }
 
 async function capturePrimaryScreen(sessionId: string) {
+  if (getConfig().mcp.browserToolsEnabled === false) throw new Error(browserToolsDisabled);
   const display = screen.getPrimaryDisplay();
   const width = Math.max(1, Math.round(display.size.width * display.scaleFactor));
   const height = Math.max(1, Math.round(display.size.height * display.scaleFactor));
   const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width, height }, fetchWindowIcons: false });
+  if (getConfig().mcp.browserToolsEnabled === false) throw new Error(browserToolsDisabled);
   const source = sources.find(item => String(item.display_id) === String(display.id)) ?? sources[0];
   if (!source || source.thumbnail.isEmpty()) throw new Error('BROWSER_SCREEN_CAPTURE_UNAVAILABLE: primary display capture returned no pixels.');
   const bytes = source.thumbnail.toPNG();
-  const attachment = await stageInputAttachment({ name: 'current-screen.png', bytes: new Uint8Array(bytes) }, await retainedInputAttachments());
+  const retained = await retainedInputAttachments();
+  if (getConfig().mcp.browserToolsEnabled === false) throw new Error(browserToolsDisabled);
+  const attachment = await stageInputAttachment({ name: 'current-screen.png', bytes: new Uint8Array(bytes) }, retained);
+  if (getConfig().mcp.browserToolsEnabled === false) throw new Error(browserToolsDisabled);
   const fileRef = authorizeGeneratedBrowserFile(sessionId, attachment);
   return { fileRef, name: attachment.name, size: attachment.size, mimeType: attachment.mimeType, width, height };
 }
 
 export function registerBrowserFilesTool(reg: SurfaceRegistrar): void {
-  if (!reg.exposedCaps.screen) return;
+  if (getConfig().mcp.browserToolsEnabled === false || !reg.exposedCaps.screen) return;
   const annotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: false } as ToolAnnotations;
   reg.register('browser_files', toolDeclaration('browser_files', () => ({
     title: 'Browser File References',
@@ -60,10 +68,21 @@ export function registerBrowserFilesTool(reg: SurfaceRegistrar): void {
     inputSchema: schema,
     annotations
   })), async input => {
+    if (getConfig().mcp.browserToolsEnabled === false) return fail(browserToolsDisabled);
     const sessionId = currentCall()?.caller.sessionId;
     if (!sessionId) return failIdentity('BROWSER_FILE_REF_IDENTITY_REQUIRED: an exact current COS session is required.');
-    return reg.guarded('screen', 'browser_files', async () => result(input.action === 'list'
-      ? { files: await recordedFileRefs(sessionId) }
-      : await capturePrimaryScreen(sessionId)));
+    return reg.guarded('screen', 'browser_files', async () => {
+      if (getConfig().mcp.browserToolsEnabled === false) return fail(browserToolsDisabled);
+      try {
+        const value = input.action === 'list'
+          ? { files: await recordedFileRefs(sessionId) }
+          : await capturePrimaryScreen(sessionId);
+        if (getConfig().mcp.browserToolsEnabled === false) return fail(browserToolsDisabled);
+        return result(value);
+      } catch (error) {
+        if (error instanceof Error && error.message === browserToolsDisabled) return fail(browserToolsDisabled);
+        throw error;
+      }
+    });
   });
 }

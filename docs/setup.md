@@ -23,7 +23,7 @@ Want screen and keyboard control? Enable **Desktop** permissions and connect its
 
 ### OpenAI Secure MCP Tunnel
 
-1. Create a tunnel in [Platform → Tunnels](https://platform.openai.com/settings/organization/tunnels), in the same workspace you use in ChatGPT.
+1. Create a tunnel in [Platform → Tunnels](https://platform.openai.com/settings/organization/tunnels), in the same workspace you use in ChatGPT. The built-in browser keeps its own sign-in, separate from Chrome and your system browser, so Platform can ask you to sign in there the first time. Sign in once, or use **Open in another browser** next to the button.
 2. Create a **Restricted** [API key](https://platform.openai.com/settings/organization/api-keys) with **Tunnels: Read** and **Tunnels: Use**.
 3. Enter the tunnel ID and key in CoS and press **Connect**.
 4. In ChatGPT, open [Plugins](https://chatgpt.com/plugins), click **Add** at the top right and choose **Add custom MCP server**. Under **Connection** pick **Tunnel** and select your tunnel (or paste its ID), set **Authentication** to **No authentication**, tick **I understand and want to continue** and click **Create as a plugin**. Where the plugin's page in ChatGPT offers **Permissions** (not on every account type), choose **Allow all tools**; otherwise answer the first tool call's prompt with **Allow → Always allow**. ChatGPT shows these labels in your language.
@@ -92,7 +92,7 @@ When it is on, CoS writes two files to `control-api/` in its user data folder:
 It then serves these routes on `127.0.0.1` only:
 
 - `GET /v1/health`: process id, version, uptime, and the routes this build serves;
-- `GET /v1/status`: connection, bridge, plugins, updater and in-flight tool calls;
+- `GET /v1/status`: connection, bridge, plugins, updater and in-flight tool calls. `toolCalls.active` lists up to 100 oldest running calls (name, `startedAt` in Unix milliseconds, and `conversationId` when proven, otherwise null). Compare its length with `toolCalls.running` for the total. Calls only waiting for their result to be recorded are not active; arguments and results are available from recorded session events;
 - `GET /v1/sessions` (up to 50 per page, `cursor`) and `GET /v1/sessions/{id}` (`live=1` adds what the app is doing or waiting for in that chat: the running turn, the deadlines it is holding and the compaction it is in or has just finished): recorded chats;
 - `GET /v1/sessions/{id}/events` (up to 100 per page, `kinds`, `before`/`after` by each event's `position`, or `from` by `seq` to follow a chat live): messages, tool calls and turns, with message text cut at 4,000 characters and tool text at 2,000. A `chat_error` for ChatGPT's history limit carries `retryAt`, the first time ChatGPT said it may be retried;
 - `GET /v1/sessions/{id}/events/stream` (`from` by `seq`, `kinds`): the same events pushed as [Server-Sent Events](https://html.spec.whatwg.org/multipage/server-sent-events.html), so a caller does not have to poll. It sends what is recorded from `from` on (the first event when omitted), then each new or revised event as it is written. Each frame has `id` (the event's `seq`), `event` (its kind) and `data` (the same JSON as the paged read); a reconnect with `Last-Event-ID` continues after that event. Idle streams carry a comment line every 15 seconds. At most four streams are open at once (a fifth gets `503 busy`), and each ends after 30 minutes, when the API is switched off, or when its reader falls too far behind, with a last `end` frame whose `data.reason` says which (`max_duration`, `stopped`, `slow_consumer`, `session_gone`, `error`): reconnect to continue;
@@ -106,11 +106,41 @@ off whenever the API is off, and left off when you turn the API back on), it als
 
 - `POST /v1/inputs` with `{ "id": "<new lowercase UUID>", "sessionId": "...", "text": "..." }` (up to 64,000 characters) sends a message to an existing chat through the same outbox as the composer. Without `sessionId` it starts a **new chat** with that message, like the composer's New chat; the new chat's id is the message `id` (also `input.sessionId` in the answer), so it can be followed right away with `GET /v1/sessions/{id}/events`. A new chat may name a `projectId` to start in that project (404 `project_not_found` for an unknown one); a project together with a `sessionId` is refused. Like the composer it connects CoS and opens the chat in your browser. To choose the model, add `"model"` and `"reasoningEffort"` together, an `id` and one of its `efforts` from `GET /v1/models`; a model or level your account does not offer is refused (409 `model_unknown` or `effort_unavailable`, or `models_unknown` before the app has read the list). Without them ChatGPT keeps its current selection. It answers 202 once the message is stored; whether ChatGPT received it is read later from `GET /v1/inputs` (`delivery`: `sent`, `not_sent`, `unconfirmed` or `pending`). Repeating an id returns the same message and does not send it again, but the outbox keeps only the last 50 finished messages (fewer when they are very large), so use a new UUID for each message. After a timeout, read `GET /v1/inputs` before sending again. A chat takes one message at a time, and if ChatGPT is writing an answer that the send would stop, the request is refused unless it also says `"interrupt": true`. Worker and helper chats cannot be sent to;
 - `POST /v1/sessions/{id}/stop` with `{ "turnId": "..." }` (the `activeTurnId` from `GET /v1/sessions/{id}?live=1` while a page runs the answer, or from `GET /v1/sessions/{id}` itself, the recorded open answer, when no page holds the chat) stops the answer the chat is writing, exactly like the app's Stop button, which also switches Goal or Loop off for that chat. It answers `202` with the chat's `live` state; the answer has ended once its `turn_end` event is recorded. When the record holds that answer open but no browser page holds the chat (recovery gave up, or the app restarted), the app ends the answer in its record as stopped itself, and the same `202` follows. It answers `409 turn_not_running` when that answer is no longer the open one, so a late request never stops a newer one, and it refuses a worker or helper chat.
-- `POST /v1/inputs/{id}/cancel` withdraws a message that has not been handed to ChatGPT. It refuses a message that was delivered, one whose Send was already authorized (it may be in ChatGPT), the first message of a new chat, a message paired with another, and a message of a worker or helper chat.
+- `POST /v1/inputs/{id}/cancel` withdraws a message that has not been handed to ChatGPT. It refuses a message that was delivered, one whose Send was already authorized (it may be in ChatGPT), the first message of a new chat, a message paired with another, and a message of a worker or helper chat. A message handed to ChatGPT as a tool result that never reported back stays listed as unconfirmed, because it may have arrived. If you looked at the chat and it did not, send `{"dismissUnconfirmed": true}` in the body of the same call: the record is retired as cancelled, the reply says `"dismissed": true`, `delivery` stays `unconfirmed`, and the message is never sent again. It is refused while a tool call of that chat is still running.
 
 **Anyone who can read your user data folder and has this switch on can write into your chats, and
 a model that reads those messages can act under the permissions you have granted.**
 With the switch off, these routes all answer 403 and nothing changes.
+
+### Calling it from PowerShell
+
+There is no helper that handles the token for you: a client reads the two files itself, on every
+run, because the token changes each time the app starts. On Windows, with the API switched on:
+
+```powershell
+$dir      = Join-Path $env:APPDATA 'chat-on-steroids\control-api'
+$endpoint = Get-Content (Join-Path $dir 'endpoint.json') -Raw | ConvertFrom-Json
+$headers  = @{ Authorization = 'Bearer ' + (Get-Content (Join-Path $dir 'token') -Raw).Trim() }
+$base     = "http://127.0.0.1:$($endpoint.port)"
+
+Invoke-RestMethod "$base/v1/health" -Headers $headers -TimeoutSec 5   # is the app up, which routes it serves
+Invoke-RestMethod "$base/v1/status"  -Headers $headers          # connection, bridge, in-flight tool calls
+Invoke-RestMethod "$base/v1/sessions" -Headers $headers         # recorded chats
+```
+
+With **Allow actions** on, this sends a message and **starts a new chat** (no `sessionId`); add
+`sessionId` to send into an existing chat. The `id` is a lowercase UUID, new for each new message. The app treats it as the message's identity: sending the same `id` again returns the existing message instead of sending twice, so keep the `id` and reuse it if a request times out and you retry:
+
+```powershell
+$body = @{ id = [guid]::NewGuid().ToString(); text = 'Hello from a script' } | ConvertTo-Json
+Invoke-RestMethod "$base/v1/inputs" -Method Post -Headers $headers -ContentType 'application/json; charset=utf-8' -Body $body
+```
+
+The folder is `~/Library/Application Support/chat-on-steroids/control-api` on macOS and
+`$XDG_CONFIG_HOME/chat-on-steroids/control-api` on Linux (`~/.config` when that is not set). The app removes `endpoint.json` when it stops, but a
+crash can leave both files behind, so a script must still be prepared for the port not answering
+(that is also how to tell a hung or dead app from a running one).
+The same warning as above applies: whoever can read these files can read and write your chats.
 
 Local agents can control broker workers when Allow actions and workers are both on.
 Save a lowercase UUID as `ownerId` and reuse it across calls and app restarts.
@@ -208,6 +238,8 @@ One row above the message box says what is wrong now, since when, how often the 
 These continuity features do not grant additional quota or access. Do not use new chats, workers, Goal/Loop or compaction to evade a provider restriction. Supervise automated work and stop a restricted workflow instead of asking another chat or tool to continue it.
 
 ## Troubleshooting
+
+For the cases that need the log (a start that stops at `window loaded`, calls held for 15 to 20 seconds, a refused `update_plan`) and what to send in an issue, see [Troubleshooting](troubleshooting.md).
 
 - **Missing or stale tools:** refresh the relevant CoS app in ChatGPT. Reloading the Chrome extension is a separate action.
 - **Provider usage limit or policy warning:** stop the affected workflow and disable its Goal/Loop automation. Follow the provider's stated reset or support/appeal process. Do not switch accounts, chats, models, plugins or tunnels to evade the restriction. A local retry or reconnection is not evidence that a policy restriction has been lifted. Keep account notices and appeal details private; a GitHub issue cannot resolve an account enforcement decision.

@@ -375,6 +375,14 @@ async function startOpenAiTunnel(opts: TunnelStartOptions): Promise<TunnelHandle
     timer = null;
   };
 
+  /**
+   * An async step of the supervisor that threw. Every step runs unawaited, so without this the
+   * rejection is dropped and the tunnel simply stops being looked after, with nothing in the log (#2572).
+   */
+  const logSupervisorFailure = (step: string) => (err: unknown): void => {
+    logError(`${tag}: ${step} threw (${err instanceof Error ? err.message : String(err)}); no further retries are scheduled for it`);
+  };
+
   const showConnected = (run: ClientRun): void => {
     if (stopped || current !== run) return;
     const first = run.shown !== 'connected';
@@ -489,6 +497,7 @@ async function startOpenAiTunnel(opts: TunnelStartOptions): Promise<TunnelHandle
     clearTimer();
     attempts += 1;
     const wait = Math.min(MAX_BACKOFF_MS, 2000 * 2 ** (attempts - 1));
+    logInfo(`${tag}: replacing the client (${detail.slice(0, 200)}); attempt ${attempts}, next start in ${Math.round(wait / 1000)}s`);
     opts.report({
       state: 'connecting-tunnel',
       detail: `${detail} Reconnecting in ${Math.round(wait / 1000)}s…`
@@ -499,6 +508,7 @@ async function startOpenAiTunnel(opts: TunnelStartOptions): Promise<TunnelHandle
       if (!retired) {
         // Starting B without proof that A stopped would create two owned tunnel trees. Fail
         // closed and let an explicit reconnect create a fresh supervisor instead.
+        logWarn(`${tag}: the old client could not be confirmed stopped, so no replacement is started; Disconnect and reconnect to try again`);
         opts.report({
           state: 'tunnel-unavailable',
           detail: 'The previous tunnel client could not be stopped safely. Disconnect and reconnect to try again.'
@@ -507,7 +517,7 @@ async function startOpenAiTunnel(opts: TunnelStartOptions): Promise<TunnelHandle
       }
       timer = setTimeout(() => {
         timer = null;
-        void launch();
+        void launch().catch(logSupervisorFailure('starting the replacement client'));
       }, wait);
       timer.unref?.();
     })();
@@ -571,7 +581,7 @@ async function startOpenAiTunnel(opts: TunnelStartOptions): Promise<TunnelHandle
             showUnknown(run);
           }
           watch(run);
-        })();
+        })().catch(logSupervisorFailure('the readiness check'));
       },
       run.shown === 'offline' ? OFFLINE_RECHECK_MS : WATCH_INTERVAL_MS
     );
@@ -631,6 +641,7 @@ async function startOpenAiTunnel(opts: TunnelStartOptions): Promise<TunnelHandle
       routed: false
     };
     current = run;
+    if (attempts > 0) logInfo(`${tag}: replacement client started (pid ${proc.pid ?? 'unknown'})`);
     // #1872: OpenAI answered this run's metadata request with "Tunnel not found".
     let tunnelNotFound = false;
 
@@ -753,7 +764,7 @@ async function startOpenAiTunnel(opts: TunnelStartOptions): Promise<TunnelHandle
     }
   };
 
-  void launch();
+  void launch().catch(logSupervisorFailure('starting the client'));
 
   return {
     healthBase: () => current?.healthBase ?? null,

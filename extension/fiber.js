@@ -314,8 +314,8 @@
   function committedPath(fiber) {
     const path = [], seen = new Set();
     let at = fiber, base = null, paired = false;
-    const view = (node, parent) => ({ memoizedProps: node.memoizedProps,
-      memoizedState: node.memoizedState, updateQueue: node.updateQueue, return: parent });
+    const view = (node, parent) => ({ key: node.key, memoizedProps: node.memoizedProps,
+      memoizedState: node.memoizedState, updateQueue: node.updateQueue, dependencies: node.dependencies, return: parent });
     const remember = (node, value) => {
       currentPaths?.set(node, value);
       if (node.alternate) currentPaths?.set(node.alternate, value);
@@ -2077,7 +2077,10 @@
       // The stripped entries below carry no app identity; read it here, ids only (sightingsOf).
       for (const sighting of sightingsOf([message])) if (sightings.length < 50 && !sightings.some(prior => prior.requestId === sighting.requestId && prior.appId === sighting.appId)) sightings.push(sighting);
       const request = str(message.metadata?.request_id), cached = data?.mapping?.[id]?.message;
-      if (live && cached?.id === id && request && cached.metadata?.request_id && cached.metadata.request_id !== request) return [];
+      if (live && cached?.id === id && request && cached.metadata?.request_id && cached.metadata.request_id !== request) {
+        sightings.length = 0;
+        return [];
+      }
       const publicMessage = selected.has(id) && message.author?.role === 'assistant' && !hiddenMessage(message) &&
         message.metadata?.is_visually_hidden_reasoning_group !== true && message.metadata?.summary_type !== 'raw_cot';
       const thought = publicMessage && thoughtMessage(message) && Array.isArray(message.content.thoughts)
@@ -2895,7 +2898,7 @@
 
   /** Picker data is account-evaluated state, never a scraped English announcement.
    * Copy only selection metadata; no conversation, account object or callbacks cross worlds. */
-  function pickerSnapshot() {
+  function pickerSnapshot(why) {
     // The closed native trigger retains the same picker owner. Passive recording
     // must not depend on discovery opening its portal first.
     const form = document.querySelector('#prompt-textarea, form[data-chatgpt-composer] [contenteditable="true"][role="textbox"]')?.closest('form');
@@ -2916,7 +2919,9 @@
     const fallback = native.length === 1 ? native[0] : triggers.length === 1 ? triggers[0] : null;
     const node = document.querySelector('[data-testid="composer-intelligence-picker-content"], [data-model-picker-view]') || identified?.node || fallback;
     let state = null;
-    try { state = identified?.picker || readPickerSnapshot(node); } catch { /* Unknown state invalidates prior proof. */ }
+    try { state = identified?.picker || readPickerSnapshot(node, why); } catch { if (why) why.reason = 'no-owner'; /* Unknown state invalidates prior proof. */ }
+    // No picker button and no mounted picker: a Free account, the Work surface or a page still mounting, not a changed shape.
+    if (!state && why && !triggers.length && !node) why.reason = 'no-trigger';
     const selected = state ? state.choices.find(choice => choice.bucket === state.currentBucket && choice.available)
       : (node && node === fallback ? closedPickerSelection(node) : null);
     const provenTrigger = identified?.node || (selected && node === fallback ? fallback : null);
@@ -2977,7 +2982,12 @@
   const PICKER_MAX_VERSIONS = 48, PICKER_MAX_CHOICES = 48;
   /** The slider's own lane order, unreadable lanes included (#1905): each one still takes an arrow key. */
   const nativeLanes = lanes => lanes.length <= PICKER_MAX_CHOICES && lanes.every(Number.isInteger) && new Set(lanes).size === lanes.length ? { lanes } : {};
-  function readPickerSnapshot(node) {
+  /** Why a picker read came back empty: a closed set, never a label or a value from the page (the drift canary). */
+  const PICKER_REASONS = ['no-trigger', 'no-owner', 'no-models-data', 'over-bounds', 'no-version', 'no-choice', 'no-current', 'selection-mismatch'];
+  function readPickerSnapshot(node, why) {
+    // `why` is optional: callers that only test for null keep working unchanged.
+    const miss = reason => { if (why) why.reason = reason; return null; };
+    let sawState = false;
     let fiber = node && fiberOf(node);
     for (let up = 0; fiber && up < MAX_CLIMB; up++, fiber = fiber.return) {
       // The September composer retains the unmounted menu as dropdownContent.
@@ -2985,8 +2995,8 @@
       const owner = fiber.memoizedProps;
       const props = owner?.composerIntelligencePickerState ? owner : owner?.dropdownContent?.props;
       const state = props?.composerIntelligencePickerState, data = props?.modelsData;
-      if (!state || !Array.isArray(data?.versions)) continue;
-      if (data.versions.length > PICKER_MAX_VERSIONS || !Array.isArray(state.bucketSelections) || state.bucketSelections.length > PICKER_MAX_CHOICES) return null;
+      if (!state || !Array.isArray(data?.versions)) { if (state) sawState = true; continue; }
+      if (data.versions.length > PICKER_MAX_VERSIONS || !Array.isArray(state.bucketSelections) || state.bucketSelections.length > PICKER_MAX_CHOICES) return miss('over-bounds');
       const id = value => typeof value === 'string' && /^[a-zA-Z0-9._-]{1,80}$/.test(value) ? value : null;
       // Native version groups may have spaces; execution slugs retain their strict contract.
       const groupId = value => typeof value === 'string' && value.length <= 80 && /^[\p{L}\p{N}._: -]+$/u.test(value) && value.trim() === value && value.trim() ? value : null;
@@ -3011,16 +3021,16 @@
         .filter(v => v.id && v.label);
       const readable = choices.filter(c => Number.isInteger(c.bucket) && c.id && c.label && c.effort);
       choices.splice(0, choices.length, ...readable);
-      if (!versions.length || !choices.length ||
-          new Set(versions.map(v => v.id)).size !== versions.length || new Set(choices.map(c => c.bucket)).size !== choices.length) return null;
+      if (!versions.length || new Set(versions.map(v => v.id)).size !== versions.length) return miss('no-version');
+      if (!choices.length || new Set(choices.map(c => c.bucket)).size !== choices.length) return miss('no-choice');
       const version = groupId(state.selectedVersionEntry?.id), currentBucket = state.currentBucket;
-      if (!versions.some(v => v.id === version) || !choices.some(c => c.bucket === currentBucket)) return null;
+      if (!versions.some(v => v.id === version) || !choices.some(c => c.bucket === currentBucket)) return miss('no-current');
       const selected = state.currentSelection;
       const chosen = choices.find(c => c.bucket === currentBucket);
-      if (selected?.modelSlug !== chosen.id || effortOf(selected) !== chosen.effort) return null;
+      if (selected?.modelSlug !== chosen.id || effortOf(selected) !== chosen.effort) return miss('selection-mismatch');
       return { version, currentBucket, versions, choices, ...lanes };
     }
-    return null;
+    return miss(sawState ? 'no-models-data' : 'no-owner');
   }
 
   /** @ehkogh/#318: the shell's evaluated powers normalize into the existing picker
@@ -3094,13 +3104,25 @@
    * projected JSON at 300,000 characters.
    */
   const PLUGIN_SCHEMA_READ_BYTES = 900000;
+  // A dense numeric array can fit the 250,000-byte publication limit with
+  // many more than 20,000 nodes. Only external Plugins get this read budget;
+  // the downstream 300,000-character and 257-tool limits remain unchanged.
+  const pluginSchemaBudget = externalPlugins => ({
+    bytes: PLUGIN_SCHEMA_READ_BYTES,
+    nodes: externalPlugins ? 150000 : 20000,
+    externalPlugins
+  });
 
   function copySchema(value, budget, depth = 0) {
     if (depth > 32 || --budget.nodes < 0) throw new Error('schema_bound');
     const spend = bytes => { budget.bytes -= bytes; if (budget.bytes < 0) throw new Error('schema_bound'); };
     if (value === null) { spend(4); return null; }
     if (typeof value === 'string') { spend(value.length * 3 + 2); return value; }
-    if (typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))) { spend(32); return value; }
+    if (typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))) {
+      // Only a finite number or boolean reaches this branch. Its primitive
+      // string length is its JSON length, without serializing a page object.
+      spend(budget.externalPlugins ? String(value).length : 32); return value;
+    }
     if (!value || typeof value !== 'object') throw new Error('schema_shape');
     if (Array.isArray(value)) {
       if (value.length > budget.nodes) throw new Error('schema_bound');
@@ -3116,6 +3138,16 @@
       result[key] = copySchema(descriptor.value, budget, depth + 1);
     }
     return result;
+  }
+
+  // A management card can reuse its connected DOM buttons while moving or
+  // removing the native Refresh action. The mark belongs to this observation,
+  // not to a previous role of the same element.
+  function markPluginRefreshControl(appId, control) {
+    for (const marked of document.querySelectorAll('[data-clf-plugin-refresh]')) {
+      if (marked !== control) marked.removeAttribute('data-clf-plugin-refresh');
+    }
+    if (control && control.getAttribute('data-clf-plugin-refresh') !== appId) control.setAttribute('data-clf-plugin-refresh', appId);
   }
 
   /**
@@ -3159,13 +3191,13 @@
     const externalPlugins = surface ? surface === 'plugins' : pluginsConnectorApp(connector.name, connector.id);
     const toolLimit = externalPlugins ? 257 : ownConnectorToolLimit(connector.name, connector.id);
     if ((!connector.actions.length && !externalPlugins) || connector.actions.length > toolLimit) return null;
-    const budget = { bytes: PLUGIN_SCHEMA_READ_BYTES, nodes: 20000 };
+    const budget = pluginSchemaBudget(externalPlugins);
     // Measured 2026-09-27: this page sends `description_model: ""` rather than null, so `??`
     // read every declaration as empty and no refresh could ever match the published schema.
     const tools = connector.actions.map(action => ({ name: action.name, description: copySchema(action.description_model || action.description, budget), inputSchema: copySchema(action.params, budget) }));
     if (tools.some(tool => !NAME.test(tool.name) || typeof tool.description !== 'string' || !tool.inputSchema || tool.inputSchema.type !== 'object') ||
         new Set(tools.map(tool => tool.name)).size !== tools.length) return null;
-    if (control && control.getAttribute('data-clf-plugin-refresh') !== appId) control.setAttribute('data-clf-plugin-refresh', appId);
+    markPluginRefreshControl(appId, control);
     // `settled`: the actions arrive in the same response as the connector itself, so an empty
     // list here is the installed state (a stale Plugins connector), not a list still loading.
     const tunnelId = typeof connector.tunnel_id === 'string' && /^tunnel_[a-zA-Z0-9]{8,80}$/.test(connector.tunnel_id) ? connector.tunnel_id : null;
@@ -3206,7 +3238,7 @@
         const externalPlugins = pluginsConnectorApp(props.connector.name, props.connector.id);
         const toolLimit = externalPlugins ? 257 : ownConnectorToolLimit(props.connector.name, props.connector.id);
         if ((!props.actions.length && !externalPlugins) || props.actions.length > toolLimit || typeof props.connector.name !== 'string') return null;
-        const budget = { bytes: PLUGIN_SCHEMA_READ_BYTES, nodes: 20000 };
+        const budget = pluginSchemaBudget(externalPlugins);
         const tools = props.actions.map(action => ({ name: action.name, description: copySchema(action.description_model ?? action.description, budget), inputSchema: copySchema(action.params, budget) }));
         if (tools.some(tool => !NAME.test(tool.name) || typeof tool.description !== 'string' || !tool.inputSchema || tool.inputSchema.type !== 'object') ||
             new Set(tools.map(tool => tool.name)).size !== tools.length) return null;
@@ -3217,7 +3249,7 @@
     if (!result || !observedCard) return null;
     // Stamp only the native button wired to this connector's header action. Never
     // invoke page callbacks; the isolated world still owns the durable claim and click.
-    if (control && control.getAttribute('data-clf-plugin-refresh') !== route[1]) control.setAttribute('data-clf-plugin-refresh', route[1]);
+    markPluginRefreshControl(route[1], control);
     return { ...result, refreshAvailable: !!control };
   }
 
@@ -3283,11 +3315,102 @@
     return edits.length;
   }
 
+  function currentRenameAccount() {
+    const rail = document.querySelectorAll('nav[data-app-navigation-rail]');
+    if (rail.length !== 1) return null;
+    const buttons = rail[0].querySelectorAll('button[aria-haspopup="menu"]');
+    if (buttons.length > 64) return null;
+    let identity = null;
+    for (const button of buttons) {
+      for (let fiber = fiberOf(button), i = 0; fiber && i < 16; fiber = fiber.return, i++) {
+        for (let context = fiber.dependencies?.firstContext, j = 0; context && j < 20; context = context.next, j++) {
+          const { accountId, userId } = context.memoizedValue ?? {};
+          if (typeof accountId !== 'string' || !/^[0-9a-f-]{36}$/i.test(accountId) ||
+              typeof userId !== 'string' || !/^user-[A-Za-z0-9_-]{12,80}$/.test(userId)) continue;
+          if (identity && (identity.accountId !== accountId || identity.userId !== userId)) return null;
+          identity ??= { accountId, userId };
+        }
+      }
+    }
+    return identity;
+  }
+
+  /** A new personal chat can reach the rendered account sidebar before its preload catches up. */
+  function renderedRenameAccount(id) {
+    const rows = document.querySelectorAll(`[role="group"][data-sidebar-archive-chatgpt-id="${id}"]`);
+    const visible = [...rows].filter(row => row.getClientRects().length > 0 &&
+      !row.closest('[hidden],[aria-hidden="true"],[inert]'));
+    if (visible.length !== 1) return null;
+    let workspaceId;
+    for (let fiber = fiberOf(visible[0]), depth = 0; fiber && depth < 140; fiber = fiber.return, depth++) {
+      const props = fiber.memoizedProps;
+      if (props?.conversationId === id && props.conversation?.id === id) {
+        const workspace = props.conversation.workspace_id;
+        if (props.conversation.is_temporary_chat !== false) return null;
+        if (workspace !== null && (typeof workspace !== 'string' || !workspace)) return null;
+        if (workspaceId !== undefined && workspaceId !== workspace) return null;
+        workspaceId = workspace;
+      }
+      if (typeof props?.accountKey === 'string' && fiber.key === props.accountKey) {
+        if (workspaceId === undefined || props.isPeek === true || props.isPreview === true) return null;
+        const accountId = /^chatgpt:([0-9a-f-]{36})$/i.exec(props.accountKey)?.[1];
+        return accountId ? { accountId, workspaceId } : null;
+      }
+    }
+    return null;
+  }
+
+  /** Match the active signed-in profile against the provider's account-scoped sidebar. */
+  async function renameAccountProof(id) {
+    const unconfirmed = { reason: 'account-unconfirmed' };
+    const route = location.pathname;
+    if (!/^[0-9a-f-]{36}$/i.test(id) || /^\/(?:g\/[^/]+\/)?c\/([a-f0-9-]{36})\/?$/i.exec(route)?.[1] !== id)
+      return unconfirmed;
+    const readHistory = () => window.__reactRouterDataRouter?.state?.loaderData?.['authenticated-layout.route']?.sidebarHistory;
+    const history = readHistory(), identity = currentRenameAccount();
+    if (!history || !identity || typeof history.accountId !== 'string') return unconfirmed;
+    if (history.accountId !== identity.accountId) return { reason: 'account-mismatch' };
+    let timer;
+    const chats = await Promise.race([Promise.resolve(history.chats), new Promise(resolve => { timer = setTimeout(() => resolve(null), 650); })])
+      .finally(() => clearTimeout(timer));
+    if (!Array.isArray(chats?.items) || chats.items.length > 500) return unconfirmed;
+    const matches = chats.items.filter(chat => chat?.id === id);
+    if (matches.length > 1) return unconfirmed;
+    const checkRendered = () => {
+      const rendered = renderedRenameAccount(id);
+      if (!rendered) return unconfirmed;
+      if (rendered.accountId !== identity.accountId) return { reason: 'account-mismatch' };
+      if (rendered.workspaceId !== null) {
+        return rendered.workspaceId === identity.accountId ? { reason: 'workspace-chat' } : unconfirmed;
+      }
+    };
+    if (!matches.length) {
+      const refusal = checkRendered();
+      if (refusal) return refusal;
+    } else if (matches[0].workspace_id !== null) {
+      // Shared workspace membership cannot prove who owns that chat.
+      const workspace = matches[0].workspace_id;
+      if (typeof workspace !== 'string' || !workspace) return unconfirmed;
+      return { reason: workspace === identity.accountId ? 'workspace-chat' : 'account-mismatch' };
+    }
+    const bytes = new TextEncoder().encode(`cos-web-rename-v1\0${identity.accountId}\0${identity.userId}`);
+    const digest = await window.crypto.subtle.digest('SHA-256', bytes);
+    const current = currentRenameAccount();
+    if (!current || route !== location.pathname) return unconfirmed;
+    if (current.accountId !== identity.accountId || current.userId !== identity.userId) return { reason: 'account-mismatch' };
+    if (history !== readHistory()) return unconfirmed;
+    if (!matches.length) {
+      const refusal = checkRendered();
+      if (refusal) return refusal;
+    }
+    return { accountKey: Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('') };
+  }
+
   const listener = (event) => {
     // Only this window, only our own request shape. Anything else is not ours to answer.
     if (event.source !== window) return;
     const data = event.data;
-    if (!data || typeof data !== 'object' || ![ASK, 'clf-picker-ask', 'clf-plugin-ask', 'clf-branch-ask', 'clf-edit-ask'].includes(data.source)) return;
+    if (!data || typeof data !== 'object' || ![ASK, 'clf-picker-ask', 'clf-plugin-ask', 'clf-branch-ask', 'clf-edit-ask', 'clf-rename-account-ask'].includes(data.source)) return;
     const nonce = typeof data.nonce === 'string' ? data.nonce.slice(0, 64) : '';
     if (!nonce) return;
     adoptAppNames(data.apps);
@@ -3295,6 +3418,12 @@
     const previousPaths = currentPaths;
     currentPaths = new WeakMap();
     try {
+    if (data.source === 'clf-rename-account-ask') {
+      const reply = proof => post({ source: 'clf-rename-account-reply', nonce, proof }, location.origin);
+      void renameAccountProof(typeof data.conversationId === 'string' ? data.conversationId : '')
+        .then(reply, () => reply({ reason: 'account-unconfirmed' }));
+      return;
+    }
     if (data.source === 'clf-branch-ask') {
       let marked = 0;
       try { marked = markBranchNewChat(nonce); } catch { /* An unknown menu shape marks nothing. */ }
@@ -3308,15 +3437,19 @@
       return;
     }
     if (data.source === 'clf-plugin-ask') {
-      let plugin = null;
-      try { plugin = pluginSnapshot(data.refresh); } catch { /* Unrecognized installed settings. */ }
-      post({ source: 'clf-plugin-reply', nonce, v: 1, plugin }, location.origin);
+      let plugin = null, diagnostic = null;
+      try { plugin = pluginSnapshot(data.refresh); } catch (error) {
+        if (['schema_bound', 'schema_shape', 'schema_accessor'].includes(error?.message)) diagnostic = error.message;
+      }
+      post({ source: 'clf-plugin-reply', nonce, v: 1, plugin, ...(diagnostic ? { diagnostic } : {}) }, location.origin);
       return;
     }
     if (data.source === 'clf-picker-ask') {
       let picker = null;
-      try { picker = pickerSnapshot(); } catch { /* Unknown provider shape fails closed. */ }
-      post({ source: 'clf-picker-reply', nonce, v: 1, picker }, location.origin);
+      const why = {};
+      try { picker = pickerSnapshot(why); } catch { /* Unknown provider shape fails closed. */ }
+      // The reason is one word of a closed set and travels only when the read came back empty.
+      post({ source: 'clf-picker-reply', nonce, v: 1, picker, ...(!picker && PICKER_REASONS.includes(why.reason) ? { reason: why.reason } : {}) }, location.origin);
       return;
     }
     try {

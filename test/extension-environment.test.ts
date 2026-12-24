@@ -13,7 +13,7 @@ const code = source.slice(start, source.indexOf('\n/** Snapshot sent only to the
 type Tab = { id: number; windowId: number; url: string; status?: string; discarded?: boolean; frozen?: boolean; groupId?: number; incognito?: boolean; lastAccessed?: number };
 function environment(options: { tabs: Tab[]; browser?: unknown; navigator?: unknown; backgroundWindow?: number | null; reply?: (id: number) => unknown }) {
   const tabReply = vi.fn(async (id: number) => {
-    const answer = options.reply ? options.reply(id) : { composer: true, sendArea: true, modelMenu: true, plusMenu: true, language: 'de-DE' };
+    const answer = options.reply ? options.reply(id) : { composer: true, sendArea: true, modelMenu: true, plusMenu: true, renameControl: false, language: 'de-DE' };
     if (answer instanceof Error) throw answer;
     return answer;
   });
@@ -44,10 +44,11 @@ it('names Chrome-family browsers by their brand and counts ChatGPT tabs by state
   expect(await run()).toEqual({
     browser: { name: 'Google Chrome', version: '154.0.7400.12' },
     tabs: { open: 5, discarded: 1, frozen: 1, loading: 1, grouped: 2, inBackgroundWindow: 2 },
-    page: { composer: true, sendArea: true, modelMenu: true, plusMenu: true, language: 'de-DE' }
+    page: { composer: true, sendArea: true, modelMenu: true, plusMenu: true, renameControl: false, language: 'de-DE' }
   });
   // The most recently used tab that is awake and loaded answers, not a discarded or frozen one.
-  expect(tabReply).toHaveBeenCalledExactlyOnceWith(6, { type: 'clf-page-checks' });
+  // The picker's shape may need one re-read five seconds later, so this one question gets a longer answer window.
+  expect(tabReply).toHaveBeenCalledExactlyOnceWith(6, { type: 'clf-page-checks' }, undefined, 9000);
 });
 
 it('names Firefox from its own browser info', async () => {
@@ -59,10 +60,31 @@ it('names Firefox from its own browser info', async () => {
 it('keeps only names, versions and booleans, whatever a page or the browser answers', async () => {
   const navigator = { userAgentData: { brands: [{ brand: 'Evil <b>Brand</b> with a very long name that goes on', version: '1' }] } };
   const { run } = environment({ tabs: [tabs[0]!], navigator,
-    reply: () => ({ composer: 'yes', sendArea: true, modelMenu: 1, plusMenu: false, language: 'en', text: 'private chat text' }) });
+    reply: () => ({ composer: 'yes', sendArea: true, modelMenu: 1, plusMenu: false, renameControl: 'private text', language: 'en', text: 'private chat text' }) });
   expect(await run()).toEqual({ browser: { name: 'unknown', version: null },
     tabs: { open: 1, discarded: 0, frozen: 0, loading: 0, grouped: 0, inBackgroundWindow: 0 },
     page: { composer: false, sendArea: true, modelMenu: false, plusMenu: false, language: 'en' } });
+});
+
+it('keeps the model picker shape only when it is one word of the closed set', async () => {
+  for (const shape of ['ok', 'not-shown', 'hydrating', 'unknown', 'drift:no-owner', 'drift:selection-mismatch']) {
+    const { run } = environment({ tabs: [tabs[0]!], reply: () => ({ composer: true, sendArea: true, modelMenu: true, plusMenu: true, language: 'en', modelPicker: shape }) });
+    expect(((await run()) as { page: { modelPicker?: string } }).page.modelPicker).toBe(shape);
+  }
+  for (const shape of ['drift:Neuer Auswahlmodus', 'drift:', 'GPT-6 Pro', 7, null, 'ok '])  {
+    const { run } = environment({ tabs: [tabs[0]!], reply: () => ({ composer: true, sendArea: true, modelMenu: true, plusMenu: true, language: 'en', modelPicker: shape }) });
+    expect(((await run()) as { page: Record<string, unknown> }).page).not.toHaveProperty('modelPicker');
+  }
+});
+
+it('keeps the picker episode only when it is a page id and a count', async () => {
+  const answer = (modelPickerEpisode: unknown) => ({ composer: true, sendArea: true, modelMenu: true, plusMenu: true, language: 'en', modelPicker: 'drift:no-owner', modelPickerEpisode });
+  const { run } = environment({ tabs: [tabs[0]!], reply: () => answer('a1b2c3d4.12') });
+  expect(((await run()) as { page: { modelPickerEpisode?: string } }).page.modelPickerEpisode).toBe('a1b2c3d4.12');
+  for (const bad of ['GPT-6 Pro', 'a1b2c3d4', 'A1B2C3D4.1', 'a1b2c3d4.0', 'a1b2c3d4.1234567', 7, null]) {
+    const { run: again } = environment({ tabs: [tabs[0]!], reply: () => answer(bad) });
+    expect(((await again()) as { page: Record<string, unknown> }).page).not.toHaveProperty('modelPickerEpisode');
+  }
 });
 
 it('reports no page when no tab can answer', async () => {
