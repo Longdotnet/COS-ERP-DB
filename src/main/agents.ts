@@ -4217,6 +4217,13 @@ export function swarmRunning(runId?: string): boolean { return runId === undefin
 /** The conversation the prime is bound to, or null when there is no run. */
 export function primeConversation(runId?: string): string | null { return scopedRun(runId)?.primeConversationId ?? null; }
 
+/** Internal broker provenance for refreshing a worker's instructions, not an authorization grant. */
+export function workerInstructionOwner(runId: string): { conversationId: string; setupProfileId: string | null } | null {
+  const run = scopedRun(runId);
+  if (!run?.primeConversationId || unpublishedRuns.has(run)) return null;
+  return { conversationId: run.primeConversationId, setupProfileId: run.setupProfileId ?? null };
+}
+
 /** The run identifier, or null. Names the run in logs, transfers and tool results. */
 export function currentRunId(conversationId?: string): string | null { return (conversationId === undefined ? scopedRun() : runForConversation(conversationId))?.runId ?? null; }
 

@@ -1,11 +1,12 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { zipSync, strToU8 } from 'fflate';
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { extractDocument, knowledgeDocumentStaticLimitations } from '../src/cos-erp-db/knowledge/document-text.js';
 import { databaseOriginFingerprint } from '../src/cos-erp-db/knowledge/index-database.js';
 import {
   getKnowledgeEvidence,
+  createKnowledgeVerificationPass,
   indexKnowledge,
   resetKnowledgeSearchCacheForTests,
   searchKnowledge,
@@ -90,6 +91,35 @@ it('indexes source and solution documents, searches narrowly, and detects stale 
   }, roots);
   expect(stale.allCurrent).toBe(false);
   expect(stale.evidence[0]?.status).toBe('stale');
+});
+
+it('shares exact source hashes during a gate and rechecks actual bytes before acceptance', async () => {
+  const filename = path.join(workspace, 'src', 'Native.cs');
+  await fs.writeFile(filename, 'class Native { int A; }');
+  await indexKnowledge({ scope: 'phase-proof', sources: [{ kind:'source',path:'/workspace/src' }] }, roots);
+  const snapshot = await readKnowledgeScope('phase-proof');
+  const ref = snapshot.evidence.find(e=>e.locator.path==='/workspace/src/Native.cs')!;
+  const request = {scope:'phase-proof',evidence:[{evidenceId:ref.id,contentHash:ref.contentHash}]};
+  const spy = vi.spyOn(fs,'readFile');
+  const reads = () => spy.mock.calls.filter(c => typeof c[0] === 'string' && path.resolve(c[0]) === filename).length;
+  try {
+    const baselineStart=performance.now();
+    for(let i=0;i<20;i++) expect((await verifyKnowledgeEvidence(request,roots)).allCurrent).toBe(true);
+    const baselineMs=performance.now()-baselineStart, baselineReads=reads();
+    spy.mockClear();
+    const pass=createKnowledgeVerificationPass(roots), cachedStart=performance.now();
+    for(let i=0;i<20;i++) expect((await pass.verify(request)).allCurrent).toBe(true);
+    expect(await pass.recheck()).toBe(true);
+    const cachedMs=performance.now()-cachedStart, cachedReads=reads();
+    expect(baselineReads).toBe(20);
+    expect(cachedReads).toBe(2);
+    console.log('PHASE_EVIDENCE_BENCH '+JSON.stringify({baselineReads,cachedReads,baselineMs,cachedMs}));
+    const stat=await fs.stat(filename);
+    await fs.writeFile(filename,'class Native { int B; }');
+    await fs.utimes(filename,stat.atime,stat.mtime);
+    expect(await pass.recheck()).toBe(false);
+    expect((await createKnowledgeVerificationPass(roots).verify(request)).allCurrent).toBe(false);
+  } finally {spy.mockRestore();}
 });
 
 it('extracts bounded DOCX text without requiring a separate Office parser', async () => {

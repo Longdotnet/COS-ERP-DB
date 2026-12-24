@@ -15,7 +15,7 @@ import type { BrowserResult } from '../shared/browser-control.js';
 import { goalErrorKey, goalErrorMessage } from '../shared/goal-errors.js';
 import { MAX_CHATGPT_MESSAGE_CHARS, userPromptText } from '../shared/user-prompt.js';
 import { CONVERSATION_DELETED } from '../shared/chat-error.js';
-import { prepareSessionPrompt } from './session/prompt.js';
+import { prepareSessionPrompt, prepareWorkerPolicyFollowup } from './session/prompt.js';
 import { NEW_CHAT, noteAutomaticReply } from './session/automatic-replies.js';
 import { pendingChatModelRequest, observeChatModels, requestChatModels, wantsSelectionCatalog, observeSelectionCatalog } from './chat-models.js';
 import { resumeModelSelection, wakeModelSelection } from './resume-model.js';
@@ -204,6 +204,7 @@ import { ownCoreHint,
   pendingWorkerSpawns,
   primeConversationGone,
   primeConversation,
+  workerInstructionOwner,
   workerBootstrapWorktreeIdentity,
   requestWorkerRevivals,
   rollbackWorkerRevivalClaim,
@@ -2730,6 +2731,8 @@ async function continueStuckFromSavedSummary(entry: { token: string; sessionId: 
  * only today, and a new text needs all 12 languages. False when the chat is not such a chat or
  * the ticket could not be ended; the ordinary hourly pickups then go on.
  */
+/** The timeline note's reason; the renderer translates exactly this sentence (#2334). */
+const SILENT_TICKET_RELEASED_NOTE = 'the new chat opened but never reported back; this chat is released and keeps its saved summary';
 async function releaseNormalChatFromSilentTicket(entry: { token: string; sessionId: string; from: string }, watch: { releaseRefused?: string }): Promise<boolean> {
   // One log line per refusal reason and ticket: this runs at every slow pass (CodeRabbit on #2336).
   const refuse = (why: string): false => {
@@ -2746,7 +2749,7 @@ async function releaseNormalChatFromSilentTicket(entry: { token: string; session
   // this check and the first read inside cancelResumeNow.
   if ((sessionTokens.get(entry.sessionId) ?? continuationForSession(entry.sessionId)?.token) !== entry.token) return refuse('another ticket owns the chat now');
   // The new chat may have reported its message since the sweep read the ticket: the guard reads that under the lock.
-  if (!await cancelResumeNow(entry.sessionId, ['dispatched-unresolved'])) return refuse('its ticket could not be ended, or its new chat reported meanwhile');
+  if (!await cancelResumeNow(entry.sessionId, ['dispatched-unresolved'], SILENT_TICKET_RELEASED_NOTE)) return refuse('its ticket could not be ended, or its new chat reported meanwhile');
   logWarn(`bridge: compaction ticket ${entry.token.slice(0, 8)} for ${entry.from} opened its new chat but it never reported back; ` +
     'the chat is released and keeps its saved summary');
   return true;
@@ -6080,17 +6083,23 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           return json(res, 409, { error: 'worker_worktree_unavailable' }, origin);
         }
       }
+      const workerOwner = workerInstructionOwner(command.spec.runId);
+      const sourceConversation = workerOwner?.conversationId;
+      const source = sourceConversation ? await findSessionByConversation(sourceConversation, { requireUnique: true }) : null;
+      const sessionId = source?.conversationId === sourceConversation ? source?.id : undefined;
       if (command.spec.type === 'worker') {
         // New workers read the source project's AGENTS.md, but when a worktree is allocated
         // only that verified checkout may be presented as their working directory.
-        const sourceConversation = primeConversation(command.spec.runId);
-        const source = sourceConversation ? await findSessionByConversation(sourceConversation, { requireUnique: true }) : null;
-        const sessionId = source?.conversationId === sourceConversation ? source?.id : undefined;
-        described.text = await prepareSessionPrompt(described.text, { sessionId, workingDirectory, subAgent: true });
-      } else if (workingDirectory) {
+        described.text = await prepareSessionPrompt(described.text, { sessionId, workingDirectory, subAgent: true, workerOwner: workerOwner ?? undefined });
+      } else {
         // Revivals carry the prime's latest user-authored message, without repeating Core or
         // source AGENTS. Reassert the same checkout after a restart or worker reuse.
-        described.text += `\n\n(COS ERP DB worker working directory: ${workingDirectory}. Keep worker task changes in this allocated Git worktree; the source project only supplies instructions.)`;
+        const worker = await findSessionByConversation(command.spec.conversationId, { requireUnique: true });
+        const previousWorkerTask = worker?.conversationId === command.spec.conversationId && worker.origin?.kind === 'worker' ? worker.origin.task : undefined;
+        const text = described.text;
+        described.text = await prepareWorkerPolicyFollowup(text, { sessionId, workingDirectory, workerOwner: workerOwner ?? undefined, previousWorkerTask });
+        if (workingDirectory && described.text === text)
+          described.text += `\n\n(COS ERP DB worker working directory: ${workingDirectory}. Keep worker task changes in this allocated Git worktree; the source project only supplies instructions.)`;
       }
     }
     if (!commands.includes(command) || command.owner !== client) return json(res, 409, { error: 'command_taken' }, origin);
@@ -7880,7 +7889,9 @@ export function cancelResume(sessionId: string): boolean {
  * only then is its browser transport retired. That ordering makes a crash between the two
  * safe: restoreCommands refuses a resume whose authoritative continuation is already aborted.
  */
-export async function cancelResumeNow(sessionId: string, onlyWhileDestination?: readonly ContinuationSendState[]): Promise<boolean> {
+export async function cancelResumeNow(sessionId: string, onlyWhileDestination?: readonly ContinuationSendState[],
+  /** Why the ticket ended, as the timeline's note says it. */
+  reason = 'cancelled'): Promise<boolean> {
   const token = sessionTokens.get(sessionId);
   const entry = token ? continuationByToken(token) : continuationForSession(sessionId);
   const queued = commands.find((command) => command.spec.type === 'resume' && command.spec.sessionId === sessionId) ?? null;
@@ -7888,7 +7899,7 @@ export async function cancelResumeNow(sessionId: string, onlyWhileDestination?: 
   if (entry?.state === 'committing' || entry?.state === 'committed') return false;
   let aborted = false;
   if (entry && entry.state !== 'aborted') {
-    aborted = await abortContinuationNow(entry.token, 'cancelled', onlyWhileDestination);
+    aborted = await abortContinuationNow(entry.token, reason, onlyWhileDestination);
     // A guarded cancel that was refused leaves the ticket and its queued command as they are.
     if (onlyWhileDestination && !aborted) return false;
     const afterAbort = continuationByToken(entry.token);

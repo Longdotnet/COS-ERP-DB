@@ -481,7 +481,17 @@ plus the explicitly linked project directory and its root `AGENTS.md` inside the
 is absent, empty or reading is disabled; no file content is read when read permission is off.
 The opening outbox input / new-worker command owns this eligibility; no history scan or extra
 sent flag decides it. Existing-chat messages, Goal/Loop continuations, plan checkpoints, worker
-revivals, compaction requests and resumed-chat bootstraps receive no appended setup block.
+revivals, compaction requests and resumed-chat bootstraps receive no appended general setup block.
+Mapped LinkQ prompts use the current workflow of the verified source root. Guided follow-ups
+carry a short continuation policy. Standard prompts carry the LinkQ Coding Standard. A
+Compact & Resume handoff tells the destination to check the live workflow before recovering
+any old task. New targets or uncertain roots require authoritative Engineering context.
+Mapped LinkQ prepare publishes the pre-code task_put review schema and deliberation conditions
+from Engineering's task store, and supports SQL-only analogue selection before ranking. Workbook
+prepare may reuse a bounded summary only after reading and hashing the currently authorized file;
+it never reuses semantic review, cell text or picture evidence. The contract's after-check reviews
+introduced named persistent PK/default declarations against the captured pre-code file names or
+bound immutable source/live SQL objects. It is a limited lexical check, not a SQL/business validator.
 A worker revival (wake) command carries the model and effort its worker was opened with
 (`commandModelSelection` → `wakeModelSelection`, vetted against the account like a resume's), so the
 page chooses them before it types (#1952; before, a wake went out on whatever ChatGPT's box held).
@@ -1562,6 +1572,21 @@ The wrapper separately checks each hunk's create/edit/move/delete permission, pa
 then records changes. Ordered exact/whitespace/limited-Unicode content matching never relaxes
 path authority. Shell-style `apply_patch` interception lives above the parser; quoting, `cd`
 and shell control flow are invocation problems, not grammar fixes.
+
+For Guided LinkQ work, Engineering owns scoped write grants.
+`contract_check(resume)` recovers the same proven session. `contract_check(handoff)` requires
+the exact task revision and explicit approval in the native COS window when continuing as
+another caller. It preserves the original contract baseline and issues a fresh external
+permit where needed. For a legacy task without a journal, the approved state must match an
+exact report of the existing file changes. `patch-admission.ts` owns journal and permit
+checks. It fences previous grants on transfer and checks actual bytes before each patch.
+The project root, file actions, dependencies and SQL drift still go through their normal
+checks. `implementation-contract.test.ts` covers approval, refusal, source drift, and transfer.
+In Standard, Core applies ordinary patches under its workspace permissions. The closest
+configured source folder determines the mode for each resolved path, including a move's
+destination. A patch touching Guided source still goes through exact contract admission as a
+whole. An explicitly supplied permit still uses its contract. `projects.test.ts` checks the
+Standard path and the Guided and write-scope refusals through the Core handler.
 
 Content-match failures explain when the expected text lies behind the forward search cursor;
 callers must order edits within each Update File block. Diagnostics bound expected text and
@@ -5461,6 +5486,12 @@ Past a `continued` end, a call of that request that *started*
 after the end is filed under the turn that began then, and the request's ownership moves there
 (`continuedRequestTurn` in `shared/chronology.ts`, live in `recordToolCall` and in the rebuild);
 a late result of a call that started before the end stays with the earlier turn (`turnOpenAt`).
+The shell reader (`fiber.js`, `shellTurnSource`) keeps the typed exchange id separate from
+the search index's slot key. If the search key differs from the typed exchange id, the
+mounted section's native key must identify that exchange or its opening user message;
+the search key must agree with the native key, be positional, or be absent. A positional
+key alone or a conflicting stable key is not proof of ownership. Shell sections are
+scanned individually so a repeated positional key cannot merge adjacent exchanges.
 Each shell turn descriptor names the user message that opened it (`question`, fiber.js
 `shellQuestion`); content.js sends it with `turn_trace`, and `writeTurnTrace` refuses an outline
 whose question differs from the turn's recorded question (`timelineTurns[turnId].questionId`), so

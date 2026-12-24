@@ -77,6 +77,7 @@ export function mainTexts(): Record<MainText, string> {
     'Import Skill folder': t('Import Skill folder'),
     'Markdown skills': t('Markdown skills'),
     'Choose a project folder for ChatGPT': t('Choose a project folder for ChatGPT'),
+    'Select an approved local LinkQ source root': t('Select an approved local LinkQ source root'),
     'Select the tunnel executable': t('Select the tunnel executable'),
     'Programs': t('Programs'),
     'Attach files': t('Attach files'),

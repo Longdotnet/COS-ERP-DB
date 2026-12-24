@@ -227,3 +227,36 @@ it('keeps identical object ids from different databases as separate graph nodes'
   expect(databaseNodes).toHaveLength(2);
   expect(new Set(databaseNodes.map(hit => hit.node.id)).size).toBe(2);
 });
+
+it('refreshes source-only graph search material when database evidence arrives or disappears', async () => {
+  const scope = 'graph-generation-transition';
+  const query = 'Sp_HRM_CalcBangLuong';
+  await indexKnowledge({ scope, sources: [{ kind: 'source', path: '/workspace/frmBangLuong.cs' }] }, roots);
+  const sourceOnly = await searchImplementationGraph(scope, 'frmBangLuong.cs', 10);
+  const sourceFile = sourceOnly.hits.find(hit => hit.node.kind === 'source_file')!;
+  expect(sourceFile).toBeTruthy();
+  expect((await expandImplementationGraph(scope, sourceFile.node.id)).edges.some(edge => edge.relation === 'calls')).toBe(false);
+  expect((await searchImplementationGraph(scope, query, 10)).hits.some(hit => hit.node.kind === 'database_object')).toBe(false);
+
+  await addDatabaseFixture(scope);
+  const current = await searchImplementationGraph(scope, query, 10);
+  expect(current.generation).not.toBe(sourceOnly.generation);
+  const procedure = current.hits.find(hit => hit.node.kind === 'database_object');
+  expect(procedure).toMatchObject({ node: { label: 'dbo.Sp_HRM_CalcBangLuong' }, score: 53 });
+  expect((await searchImplementationGraph(scope, query.toUpperCase(), 10)).hits).toEqual(current.hits);
+  const graph = await expandImplementationGraph(scope, sourceFile.node.id);
+  expect(graph.edges).toEqual(expect.arrayContaining([
+    expect.objectContaining({ relation: 'calls', confidence: 'high' }),
+    expect.objectContaining({ relation: 'calls', confidence: 'medium' }),
+    expect.objectContaining({ relation: 'binds', confidence: 'high' })
+  ]));
+
+  await mutateKnowledgeScope(scope, snapshot => {
+    const evidence = snapshot.evidence.filter(item => item.kind !== 'database');
+    return { ...snapshot, evidence, generation: knowledgeSha256('removed-db:' + evidence.map(item => item.id).join('|')) };
+  });
+  const removed = await searchImplementationGraph(scope, query, 10);
+  expect(removed.generation).not.toBe(current.generation);
+  expect(removed.hits.some(hit => hit.node.kind === 'database_object')).toBe(false);
+  expect((await expandImplementationGraph(scope, sourceFile.node.id)).edges.some(edge => edge.relation === 'calls')).toBe(false);
+});

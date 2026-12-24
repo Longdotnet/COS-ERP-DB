@@ -999,6 +999,29 @@ it('adds picker-selected projects, reuses containing approval, and leaves cancel
   const uncolored = await handlers.get('projects:color')!(null, { id: first.data.id, color: null }) as any;
   expect(uncolored).toMatchObject({ ok: true, data: { id: first.data.id } });
   expect(uncolored.data.color).toBeUndefined();
+  const workflows = await handlers.get('projects:engineering-workflows')!(null, {}) as any;
+  expect(workflows).toMatchObject({ ok: true, data: expect.arrayContaining([
+    expect.objectContaining({ id: first.data.id, mode: 'guided', available: true })
+  ]) });
+  const workflow = await handlers.get('projects:engineering-workflow-set')!(null, { id: first.data.id, mode: 'standard' }) as any;
+  expect(workflow).toMatchObject({ ok: true, data: { id: first.data.id, mode: 'standard' } });
+  expect(await handlers.get('projects:engineering-workflow-set')!(null, { id: first.data.id, mode: 'off' })).toMatchObject({ ok: false });
+  expect(await handlers.get('projects:engineering-workflow-set')!(null, { id: first.data.id, mode: 'guided', readOnly: false })).toMatchObject({ ok: false });
+  expect(await handlers.get('projects:engineering-workflow-set')!(null, { id: first.data.id, mode: 'guided' })).toMatchObject({ ok: true, data: { mode: 'guided' } });
+  expect(getConfig().roots).toHaveLength(1);
+  const linkqSource = path.join(folder, 'Source-Control-Mapping', 'Customer', 'src');
+  await fs.mkdir(linkqSource, { recursive: true });
+  await fs.writeFile(path.join(linkqSource, 'Customer.sln'), '');
+  await fs.writeFile(path.join(linkqSource, 'LinkQ.Modules.Test.csproj'), '<Project/>');
+  vi.mocked(dialog.showOpenDialog).mockResolvedValue({ canceled: false, filePaths: [linkqSource] });
+  const chosenRoot = await handlers.get('engineering-roots:choose')!(null, {}) as any;
+  expect(chosenRoot).toMatchObject({ ok: true, data: { mode: 'guided', available: true } });
+  const rootPath = chosenRoot.data.path;
+  expect(await handlers.get('engineering-roots:set')!(null, { path: rootPath, mode: 'standard' })).toMatchObject({ ok: true, data: { mode: 'standard' } });
+  expect(await handlers.get('engineering-roots:set')!(null, { path: rootPath, mode: 'standard', readOnly: false })).toMatchObject({ ok: false });
+  expect(await handlers.get('engineering-roots:list')!(null, {})).toMatchObject({ ok: true, data: { roots: expect.arrayContaining([expect.objectContaining({ path: rootPath, mode: 'standard' })]) } });
+  expect((await handlers.get('projects:list')!(null, {}) as any).data).toHaveLength(2);
+  expect(getConfig().roots).toHaveLength(1);
   // #1797: the secrets shield's per-project switch.
   const shieldOff = await handlers.get('projects:secrets-shield')!(null, { id: first.data.id, off: true }) as any;
   expect(shieldOff).toMatchObject({ ok: true, data: { id: first.data.id, secretsShieldOff: true } });

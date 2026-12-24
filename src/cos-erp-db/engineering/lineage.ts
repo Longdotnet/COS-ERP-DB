@@ -5,7 +5,9 @@ import { managedWorkerAllocationIdentity, managedWorkerIsolationRequired } from 
 import { getConfig } from '../../main/config.js';
 import { currentCall, currentCaller } from '../../main/mcp/call-context.js';
 import { getProject, projectWorkspace } from '../../main/projects.js';
-import { nativePathIdentity } from '../../main/sandbox.js';
+import { nativePathIdentity, resolvePath } from '../../main/sandbox.js';
+import { isSkillPath, isSkillVirtualPath } from '../../main/skill-access.js';
+import type { Root } from '../../shared/types.js';
 import { getSession } from '../../main/session/store.js';
 import { currentWorkspace } from '../../main/workspace.js';
 import { lookupWorkerWorkspace, validateWorkerWorkspaceLease } from '../../main/worktrees/index.js';
@@ -17,11 +19,48 @@ export interface EngineeringLineageOptions {
   profile?: string;
   runtimeFamily?: string | null;
   sourceRevision?: string | null;
+  /** Explicit target for callers without a COS project binding; never a chat identity. */
+  projectRoot?: string;
 }
 
 export interface ResolvedEngineeringLineage {
   lineage: EngineeringProjectLineage;
   workspace: { virtual: string; real: string };
+  /** Informational: target was explicitly selected or pinned, rather than learned cwd. */
+  explicitTargetSelected?: boolean;
+}
+
+// A verified COS conversation may explicitly select its Engineering target without
+// changing the ordinary learned cwd. Reading a donor or another module must not
+// silently move this target. External/unattributed callers still use projectRoot per call.
+const engineeringTargets = new Map<string, { root: string; at: number }>();
+function engineeringTargetOwner(): string | null {
+  const caller = currentCaller();
+  return caller.conversationId ? (caller.setupProfileId ?? '') + ':' + caller.conversationId : null;
+}
+export function rememberExplicitEngineeringTarget(resolved: ResolvedEngineeringLineage): boolean {
+  const owner = engineeringTargetOwner();
+  if (!owner) return false;
+  engineeringTargets.set(owner, { root: resolved.workspace.virtual, at: Date.now() });
+  while (engineeringTargets.size > 128) engineeringTargets.delete(engineeringTargets.keys().next().value!);
+  return true;
+}
+function targetForOwner(owner: string | null, refresh: boolean): string | undefined {
+  if (!owner) return undefined;
+  const target = engineeringTargets.get(owner);
+  if (!target) return undefined;
+  if (Date.now() - target.at > 12 * 60 * 60 * 1000) { engineeringTargets.delete(owner); return undefined; }
+  if (refresh) target.at = Date.now();
+  return target.root;
+}
+
+function explicitEngineeringTarget(): string | undefined {
+  return targetForOwner(engineeringTargetOwner(), true);
+}
+
+/** Broker-proven prime only; a prompt hint, never a pin or filesystem grant for a worker. */
+export function workerEngineeringTargetHint(owner: { conversationId: string; setupProfileId: string | null }): string | undefined {
+  return targetForOwner(owner.conversationId ? (owner.setupProfileId ?? '') + ':' + owner.conversationId : null, false);
 }
 
 export interface EngineeringProjectDefaults {
@@ -175,7 +214,7 @@ export function engineeringLineageKey(rootIdentity: string, profile: string, _ru
   ].join('\0'));
 }
 
-export async function resolveEngineeringLineage(options: EngineeringLineageOptions = {}): Promise<ResolvedEngineeringLineage> {
+export async function resolveEngineeringLineage(options: EngineeringLineageOptions = {}, roots?: readonly Root[]): Promise<ResolvedEngineeringLineage> {
   const caller = currentCaller();
   const call = currentCall();
   let projectId: string | null = null;
@@ -203,11 +242,26 @@ export async function resolveEngineeringLineage(options: EngineeringLineageOptio
       if (!workspace) workspace = await projectWorkspace(project.id);
     }
   }
-  if (!workspace) {
+  const pinnedTarget = options.projectRoot === undefined && !workspace ? explicitEngineeringTarget() : undefined;
+  const requestedRoot = options.projectRoot ?? pinnedTarget;
+  if (requestedRoot !== undefined) {
+    // Validate the actual task target for this invocation. Do not learn it into the
+    // legacy shared unattributed cwd, or let it override a bound project/worktree.
+    const explicit = await resolvePath(roots ?? getConfig().roots, requestedRoot);
+    if (explicit.root.remote || isSkillVirtualPath(explicit.virtual) || isSkillPath(explicit.real)
+      || !(await fs.stat(explicit.real)).isDirectory()) {
+      throw new Error('ENGINEERING_PROJECT_INVALID: projectRoot must be an approved local project directory');
+    }
+    if (workspace && nativePathIdentity(workspace.real) !== nativePathIdentity(explicit.real)) {
+      throw new Error('ENGINEERING_PROJECT_MISMATCH: projectRoot differs from the bound project or verified worker checkout');
+    }
+    workspace ??= { virtual: explicit.virtual, real: explicit.real };
+  }
+  if (!workspace && (caller.conversationId || caller.requestId || caller.sessionId)) {
     const current = currentWorkspace();
     if (current) workspace = { virtual: current.virtual, real: current.real };
   }
-  if (!workspace) throw new Error('ENGINEERING_PROJECT_REQUIRED: bind the chat to a project or establish its workspace first');
+  if (!workspace) throw new Error('ENGINEERING_PROJECT_REQUIRED: supply the actual owning project as top-level projectRoot on each Engineering call, or use a COS chat bound to the project');
 
   const identity = await resolveEngineeringProjectIdentity(workspace.real, options);
   const profile = identity.profile;
@@ -217,6 +271,7 @@ export async function resolveEngineeringLineage(options: EngineeringLineageOptio
   const key = engineeringLineageKey(rootIdentity, profile, runtimeFamily);
   return {
     lineage: { key, projectId, rootIdentity, profile, runtimeFamily, sourceRevision },
-    workspace
+    workspace,
+    explicitTargetSelected: requestedRoot !== undefined
   };
 }

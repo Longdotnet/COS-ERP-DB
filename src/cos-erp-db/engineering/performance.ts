@@ -18,6 +18,8 @@ interface EngineeringPerformanceInvocation {
   startedAt: string;
   elapsedMs: number;
   success: boolean;
+  /** Hash of a stable, bounded outcome projection (no source or blocker text). */
+  outcomeSignature?: string;
   phases: EngineeringPerformancePhase[];
 }
 
@@ -101,18 +103,21 @@ export async function observeEngineeringInvocation<T>(
   taskKey: string,
   action: string,
   operation: () => Promise<T>,
-  extractRevision?: (value: T) => number | null
+  extractRevision?: (value: T) => number | null,
+  extractOutcomeSignature?: (value: T) => string | null
 ): Promise<T> {
   const startedAt = new Date().toISOString();
   const start = performance.now();
   const context: RunningInvocation = { phases: [] };
   let success = false;
   let revision: number | null = null;
+  let outcomeSignature: string | null = null;
   try {
     return await active.run(context, async () => {
       const value = await operation();
       success = !(value && typeof value === 'object' && 'isError' in value && value.isError === true);
       try { revision = extractRevision?.(value) ?? null; } catch { /* telemetry only */ }
+      try { outcomeSignature = extractOutcomeSignature?.(value) ?? null; } catch { /* telemetry only */ }
       return value;
     });
   } finally {
@@ -124,6 +129,7 @@ export async function observeEngineeringInvocation<T>(
         startedAt,
         elapsedMs: finiteCount(performance.now() - start),
         success,
+        ...(outcomeSignature && /^[a-f0-9]{64}$/.test(outcomeSignature) ? { outcomeSignature } : {}),
         phases: context.phases
       });
     } catch {

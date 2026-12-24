@@ -533,6 +533,7 @@ export type ApplyPatchFileChange =
  */
 export interface ApplyPatchAction {
   changes: Map<string, ApplyPatchFileChange>;
+  finalFiles: ReadonlyMap<string, string | null>;
   updateFileMode: ApplyPatchFileUpdateMode;
   patch: string;
   cwd: string;
@@ -659,5 +660,6 @@ export async function verifyApplyPatchArgs(
     }
   }
 
-  return { changes, updateFileMode, patch: args.patch, cwd: effectiveCwd };
+  const finalFiles = new Map([...pending].map(([file, state]) => [file, state.present ? state.content : null]));
+  return { changes, finalFiles, updateFileMode, patch: args.patch, cwd: effectiveCwd };
 }

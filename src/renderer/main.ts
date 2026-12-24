@@ -62,6 +62,7 @@ import { parseCommandAllowlistText } from '../shared/command-allowlist.js';
  */
 
 import type { AppApi, SettingsPatch } from '../preload/index.js';
+import type { EngineeringWorkflowMode, LinkqEngineeringRootView } from '../shared/projects.js';
 import { requiresApprovedFilesystemRoot } from '../shared/capabilities.js';
 import type { AppState, Capability, ChatBrowser, Config, LogEntry, SurfaceStatus } from '../shared/types.js';
 import { opensInCosBrowser } from '../shared/cos-browser-sites.js';
@@ -89,6 +90,115 @@ declare global {
 }
 
 const api = window.api;
+let workflowRefresh = 0;
+let workflowRows: LinkqEngineeringRootView[] | null = null;
+const workflowSaves = new Set<string>();
+
+function linkqSourceLabel(row: LinkqEngineeringRootView): string {
+  const parts = row.path.split(/[\\/]+/);
+  const mapping = parts.findIndex(part => part.toLowerCase() === 'source-control-mapping');
+  const group = parts[mapping + 1];
+  const owner = parts[mapping + 2];
+  if (mapping < 0 || !group || !owner || owner === row.name) return row.name;
+  return `${owner} · ${row.name}`;
+}
+
+function filterLinkqEngineeringRoots(): void {
+  const query = $<HTMLInputElement>('linkqEngineeringFilter').value.trim().toLowerCase();
+  const rows = $('projectEngineeringWorkflows').querySelectorAll<HTMLElement>('.setting');
+  let visible = 0;
+  for (const row of rows) {
+    row.hidden = !(row.dataset.search ?? '').includes(query);
+    if (!row.hidden) visible++;
+  }
+  if (workflowRows === null) return;
+  const status = $('projectEngineeringWorkflowStatus');
+  status.hidden = visible > 0;
+  ui(status, 'textContent', () => t(workflowRows?.length ? 'No matching source folders.' : 'No LinkQ source roots found.'));
+}
+
+function paintProjectEngineeringWorkflows(rows: LinkqEngineeringRootView[]): void {
+  if (JSON.stringify(workflowRows) === JSON.stringify(rows)) return;
+  workflowRows = rows;
+  const list = $('projectEngineeringWorkflows');
+  list.replaceChildren();
+  const status = $('projectEngineeringWorkflowStatus');
+  status.hidden = rows.length > 0;
+  ui(status, 'textContent', () => t('No LinkQ source roots found.'));
+  for (const row of rows) {
+    const label = el('label', 'setting');
+    const description = el('span', 'setting-text');
+    const name = linkqSourceLabel(row);
+    label.dataset.search = (name + ' ' + row.path).toLowerCase();
+    description.append(el('b', '', name), el('em', 'linkq-root-path', row.path));
+    if (!row.available) description.append(el('em', '', () => t('Project folder unavailable')));
+    const select = document.createElement('select');
+    for (const [value, title] of [['guided', 'Guided'], ['standard', 'Standard coding']] as const) {
+      const option = document.createElement('option');
+      option.value = value;
+      ui(option, 'textContent', () => t(title));
+      select.append(option);
+    }
+    select.value = row.mode;
+    select.disabled = !row.available || workflowSaves.has(row.path);
+    select.addEventListener('change', async () => {
+      if (workflowSaves.has(row.path) || !row.available) return;
+      const mode = select.value as EngineeringWorkflowMode;
+      workflowSaves.add(row.path);
+      select.disabled = true;
+      ++workflowRefresh;
+      try {
+        const saved = await run(api.setLinkqEngineeringRootWorkflow(row.path, mode));
+        if (saved) row.mode = saved.mode;
+        select.value = row.mode;
+      } catch {
+        select.value = row.mode;
+        toast(t('Could not save project coding workflow'));
+      } finally {
+        workflowSaves.delete(row.path);
+        select.disabled = !row.available;
+      }
+    });
+    label.append(description, select);
+    list.append(label);
+  }
+  filterLinkqEngineeringRoots();
+}
+
+async function refreshProjectEngineeringWorkflows(): Promise<void> {
+  if (workflowSaves.size) return;
+  const generation = ++workflowRefresh;
+  try {
+    const reply = await api.listLinkqEngineeringRoots();
+    if (generation !== workflowRefresh || workflowSaves.size) return;
+    if (!reply.ok) throw new Error(reply.error);
+    paintProjectEngineeringWorkflows(reply.data.roots);
+    $('linkqEngineeringScanLimited').hidden = !reply.data.scanLimited;
+  } catch {
+    if (generation !== workflowRefresh) return;
+    workflowRows = null;
+    $('projectEngineeringWorkflows').replaceChildren();
+    $('linkqEngineeringScanLimited').hidden = true;
+    const status = $('projectEngineeringWorkflowStatus');
+    status.hidden = false;
+    ui(status, 'textContent', () => t('Could not read project coding workflows'));
+  }
+}
+
+$('refreshLinkqEngineeringRoots').addEventListener('click', () => void refreshProjectEngineeringWorkflows());
+$('linkqEngineeringFilter').addEventListener('input', filterLinkqEngineeringRoots);
+$<HTMLButtonElement>('chooseLinkqEngineeringRoot').addEventListener('click', async () => {
+  const button = $<HTMLButtonElement>('chooseLinkqEngineeringRoot');
+  if (button.disabled || workflowSaves.size) return;
+  button.disabled = true;
+  try {
+    await run(api.chooseLinkqEngineeringRoot());
+    workflowRows = null;
+    await refreshProjectEngineeringWorkflows();
+  } catch { toast(t('Could not read project coding workflows')); }
+  finally { button.disabled = false; }
+});
+
 const scheduled = initScheduled({
   list: () => api.listSchedules(),
   pause: (sessionId, paused) => api.pauseSchedule(sessionId, paused),
@@ -293,6 +403,7 @@ function showTab(requested: string): void {
   $('workspaceSettings').hidden = false;
   $('workspaceSettings').classList.toggle('is-sel', settings);
   if (name === 'usage') void refreshUsage();
+  if (name === 'linkq-engineering') void refreshProjectEngineeringWorkflows();
   if (name === 'scheduled') void scheduled.refresh();
   if (agentPage) void paintRecordingStorageUsage();
   $('tabs').hidden = !settings;

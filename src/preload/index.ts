@@ -13,7 +13,7 @@ import type { InputAttachment } from '../shared/input.js';
 import type { UsageOverview } from '../shared/usage.js';
 import type { ProviderUsage } from '../shared/provider-usage.js';
 import type { InputArgs, InputEntry } from '../main/session/input.js';
-import type { ChatgptProjectChoice, LocalProject, ProjectColor, RelatedFolderView } from '../shared/projects.js';
+import type { ChatgptProjectChoice, EngineeringWorkflowMode, LinkqEngineeringRootView, LinkqEngineeringRootsView, LocalProject, ProjectColor, ProjectEngineeringWorkflowView, RelatedFolderView } from '../shared/projects.js';
 import type { ProjectDirectoryListing, ProjectFileMutationResult, ProjectFilePreview, ProjectFileSaveResult, ProjectFilesChanged } from '../shared/project-files.js';
 import type { CheckpointRestoreResult, ProjectGitChanged, ProjectGitDiff, ProjectGitSnapshot, TurnCheckpointRestoreResult } from '../shared/project-git.js';
 import type { PetLibraryState, PetOverlayControlState, PetRuntimeAsset } from '../shared/pets.js';
@@ -348,6 +348,11 @@ const api = {
   listSessions: (options?: { cursor?: SessionListCursor; limit?: number; projectId?: string }) =>
     call<SessionList>('sessions:list', options ?? {}),
   listProjects: () => call<LocalProject[]>('projects:list'),
+  listProjectEngineeringWorkflows: () => call<ProjectEngineeringWorkflowView[]>('projects:engineering-workflows'),
+  setProjectEngineeringWorkflow: (id: string, mode: EngineeringWorkflowMode) => call<ProjectEngineeringWorkflowView>('projects:engineering-workflow-set', { id, mode }),
+  listLinkqEngineeringRoots: () => call<LinkqEngineeringRootsView>('engineering-roots:list'),
+  setLinkqEngineeringRootWorkflow: (path: string, mode: EngineeringWorkflowMode) => call<LinkqEngineeringRootView>('engineering-roots:set', { path, mode }),
+  chooseLinkqEngineeringRoot: () => call<LinkqEngineeringRootView | null>('engineering-roots:choose'),
   // `chatgpt: 'later'`: the person picks a new or an existing ChatGPT Project next (#1756).
   addProject: (options?: { chatgpt?: 'later' }) => call<LocalProject | null>('projects:add', options ?? {}),
   addRemoteProject: (address: string, folder: string, options?: { chatgpt?: 'later' }) => call<LocalProject>('projects:addRemote', { address, folder, ...(options ?? {}) }),

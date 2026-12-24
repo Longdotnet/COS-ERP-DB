@@ -1,5 +1,4 @@
 import { promises as fs } from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 
@@ -10,11 +9,12 @@ import * as projects from '../src/main/projects.js';
 import * as sessions from '../src/main/session/store.js';
 import * as worktrees from '../src/main/worktrees/index.js';
 import { resolveEngineeringLineage } from '../src/cos-erp-db/engineering/lineage.js';
+import { makeTempDir, removeTempDir } from './helpers.js';
 
 afterEach(() => vi.restoreAllMocks());
 
 it('keeps project metadata but resolves Engineering against the verified managed worker checkout', async () => {
-  const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'cos-engineering-worktree-'));
+  const temp = await makeTempDir('cos-engineering-worktree-');
   try {
     const source = path.join(temp, 'source');
     const checkout = path.join(temp, '.cos-erp-db-worktrees', 'owned', 'tree');
@@ -52,7 +52,10 @@ it('keeps project metadata but resolves Engineering against the verified managed
     expect(resolved.lineage).toMatchObject({ projectId: 'project-1', profile: 'linkq' });
     expect(validate).toHaveBeenCalledWith(lease, [{ name: 'approved', path: temp }]);
     expect(sourceWorkspace).not.toHaveBeenCalled();
+    await expect(runInCallContext(call, () => resolveEngineeringLineage({
+      projectRoot: '/approved/source'
+    }))).rejects.toThrow('ENGINEERING_PROJECT_MISMATCH');
   } finally {
-    await fs.rm(temp, { recursive: true, force: true });
+    await removeTempDir(temp);
   }
 });

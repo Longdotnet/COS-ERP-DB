@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { semanticReviewBindingSchema } from './semantic-review-schema.js';
 
 // P0 LQ-01..20 mapped to the 30 review dimensions in the LinkQ policy.
 // A semantic review is never equivalent to a machine execution receipt.
@@ -32,7 +33,7 @@ export const LINKQ_CRITERIA = [
   { id: 'Q27', title: 'Kiểm thử hành vi và regression', rules: ['LQ-09', 'LQ-11', 'LQ-19'], kinds: ['verification', 'file', 'workbook'], check: 'Nêu scenario, input/expected/actual, runtime/Designer/load/save/delete nếu liên quan; chưa chạy thì pending.' },
   { id: 'Q28', title: 'SQL correctness và performance', rules: ['LQ-17', 'LQ-19'], kinds: ['database', 'file', 'verification'], check: 'Kiểm tra kết quả, NULL/boundary/duplicate/scope; nếu ảnh hưởng dữ liệu lớn cần runtime proof và so sánh reads/CPU/duration.' },
   { id: 'Q29', title: 'Diff cuối và bảo toàn thay đổi', rules: ['LQ-07', 'LQ-18', 'LQ-19'], kinds: ['file', 'verification'], check: 'Review diff, pending changes, comment cũ, tài nguyên, không đổi file ngoài scope.' },
-  { id: 'Q30', title: 'Bàn giao trung thực', rules: ['LQ-19', 'LQ-20'], kinds: ['task', 'file', 'verification'], check: 'Phân biệt static/script-ready/build/runtime/user applied, nêu giới hạn và rủi ro; không tự tick hoàn thành.' }
+  { id: 'Q30', title: 'Bàn giao trung thực', rules: ['LQ-19', 'LQ-20'], kinds: ['task', 'file', 'verification'], check: 'Báo cáo .md dễ đọc, có đường dẫn thực và dẫn chứng kiểm tra được; tách thay đổi, phát hiện ngoài phạm vi, kết quả và phụ lục kỹ thuật. Phân biệt static/script-ready/build/runtime/user applied; nêu giới hạn, rủi ro và việc chưa làm; không tự tick hoàn thành.' }
 ] as const;
 
 const note = z.string().trim().min(1).max(2000);
@@ -49,21 +50,24 @@ const anchor = z.discriminatedUnion('kind', [
 ]);
 export const checklistAssessmentSchema = z.object({
   id: criterion, status: z.enum(['reviewed', 'pending', 'failed', 'blocked']),
-  note, evidence: z.array(anchor).max(12),
+  note, evidence: z.array(anchor).max(16),
   checks: z.array(z.object({
     level: z.enum(['static', 'runtime']), scenario: note, expected: note, observed: note,
+    scope: z.enum(['code_convention', 'designer_roundtrip']).optional(),
     result: z.enum(['passed', 'failed', 'pending'])
   }).strict()).max(12).optional()
 }).strict();
 export const checklistRequestSchema = z.object({
   taskKey: z.string().trim().min(1).max(160), expectedRevision: z.number().int().positive(),
-  assessments: z.array(checklistAssessmentSchema).max(30)
+  assessments: z.array(checklistAssessmentSchema).max(30),
+  semanticReviews: z.array(semanticReviewBindingSchema).max(64).optional()
 }).strict();
 export const checklistReviewSchema = z.object({
   version: z.literal(1), taskKey: z.string().min(1).max(160), taskRevision: z.number().int().positive(),
   capturedAt: z.string().datetime(), basisHash: sha,
   files: z.array(z.object({ path, sha256: sha.nullable() }).strict()).max(64),
-  assessments: z.array(checklistAssessmentSchema).max(30)
+  assessments: z.array(checklistAssessmentSchema).max(30),
+  semanticReviews: z.array(semanticReviewBindingSchema).max(64).optional()
 }).strict();
 export type LinkqChecklistReview = z.infer<typeof checklistReviewSchema>;
 export type LinkqChecklistAssessment = z.infer<typeof checklistAssessmentSchema>;

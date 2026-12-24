@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import { zipSync, strToU8 } from 'fflate';
-import { extractVisibleWorkbook, readWorkbookPicture, workbookInventory } from '../src/cos-erp-db/knowledge/xlsx-workbook.js';
+import { extractVisibleWorkbook, inspectVisibleWorkbookCached, readWorkbookPicture, summarizeVisibleWorkbook, workbookInventory } from '../src/cos-erp-db/knowledge/xlsx-workbook.js';
 
 const s = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
 const r = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
@@ -58,4 +58,39 @@ it('reads workbook relationships and visible cells, preserving formula, layout a
 it('fails closed for an archive with no trustworthy workbook inventory', () => {
   const bytes = Buffer.from(zipSync({ 'xl/worksheets/sheet1.xml': strToU8(sheet('<sheetData/>')) }));
   expect(() => workbookInventory(bytes)).toThrow(/visibility/);
+});
+
+it('reuses only exact-content summaries without sharing mutable data or trusting changed workbook bytes', () => {
+  const bytes = fixture();
+  const full = extractVisibleWorkbook(bytes);
+  const expected = {
+    inventory: full.inventory,
+    sheets: full.sheets.map(s => ({ name: s.name, meaningfulCells: s.meaningfulCells, visualCount: s.visuals.length, limitations: s.limitations.slice(0, 5) }))
+  };
+  const summary = summarizeVisibleWorkbook(bytes);
+  expect(summary).toEqual(expected);
+  summary.inventory.visible[0]!.name = 'Modified by caller';
+  summary.sheets.length = 0;
+  expect(summarizeVisibleWorkbook(Buffer.from(bytes))).toEqual(expected);
+  expect(JSON.stringify(summarizeVisibleWorkbook(bytes))).not.toMatch(/HIDDEN_CONFLICT|VERY_HIDDEN_CONFLICT|A1=VISIBLE/);
+  const changed = Buffer.from(zipSync({ 'xl/worksheets/sheet1.xml': strToU8(sheet('<sheetData/>')) }));
+  expect(() => summarizeVisibleWorkbook(changed)).toThrow(/visibility/);
+  expect(summarizeVisibleWorkbook(bytes)).toEqual(expected);
+});
+
+it('reuses full visible extraction for paged inspection without dropping evidence or admitting stale/hidden sheets', () => {
+  const bytes = fixture();
+  const full = extractVisibleWorkbook(bytes);
+  expect(inspectVisibleWorkbookCached(bytes)).toEqual(full);
+  expect(inspectVisibleWorkbookCached(Buffer.from(bytes), ['Image only', 'Main'])).toEqual(extractVisibleWorkbook(bytes, ['Image only', 'Main']));
+  const page = inspectVisibleWorkbookCached(bytes, 'Main');
+  page.sheets[0]!.text = 'caller mutation';
+  page.inventory.visible.length = 0;
+  expect(inspectVisibleWorkbookCached(bytes, 'Main')).toEqual(extractVisibleWorkbook(bytes, 'Main'));
+  expect(workbookInventory(bytes)).toEqual(full.inventory);
+  expect(() => inspectVisibleWorkbookCached(bytes, 'Secret')).toThrow(/visible/);
+  expect(inspectVisibleWorkbookCached(bytes, ['Main', 'Main'])).toEqual(extractVisibleWorkbook(bytes, ['Main', 'Main']));
+  const changed = Buffer.from(zipSync({ 'xl/worksheets/sheet1.xml': strToU8(sheet('<sheetData/>')) }));
+  expect(() => inspectVisibleWorkbookCached(changed, 'Main')).toThrow(/visibility/);
+  expect(inspectVisibleWorkbookCached(bytes)).toEqual(full);
 });

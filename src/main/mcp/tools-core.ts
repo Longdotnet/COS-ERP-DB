@@ -1,6 +1,7 @@
 import { toolDeclaration } from './tool-declarations.js';
 import { registerPlanTool } from './plan-tool.js';
 import { outsideChangeScope } from '../../cos-erp-db/engineering/change-scope.js';
+import { admitEngineeringPatch, serializeEngineeringPatch } from '../../cos-erp-db/engineering/patch-admission.js';
 import { registerUserRequestTools } from './user-request-tools.js';
 import { goalWorkerChat, imageExportCapable } from '../bridge.js';
 import { exportImage, ImageExportError } from '../image-export.js';
@@ -721,11 +722,12 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
         inputSchema: z
           .object({
             patch: z.string().describe(APPLY_PATCH_ARGUMENT_DESCRIPTION),
-            writeScope: z.array(z.string().trim().min(1).max(4096)).min(1).max(16).optional().describe('Explicit permitted directories for this patch. Use when the user limits changes to specific modules; all resolved source and destination paths must remain inside these directories.')
+            writeScope: z.array(z.string().trim().min(1).max(4096)).min(1).max(16).optional().describe('Explicit permitted directories for this patch. Use when the user limits changes to specific modules; all resolved source and destination paths must remain inside these directories.'),
+            patchPermit: z.string().uuid().optional().describe('Guided LinkQ external caller: use the scoped permit from engineering contract_check(before) or a locally approved contract_check(handoff). Standard does not require a permit.')
           })
           .strict()
       })),
-      async ({ patch, writeScope }) =>
+      async ({ patch, writeScope, patchPermit }) =>
         guard('apply_patch', async () => {
           if (!caps.create && !caps.edit && !caps.move && !caps.deleteFile) {
             return fail(
@@ -767,7 +769,7 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
           }
           const base = await resolveIn(ctx.roots, baseVirtual, { remote: true });
           await validatedWorkspace();
-          return (await runParsedPatch(args, ctx.roots, base, caps, writeScope)).result;
+          return (await runParsedPatch(args, ctx.roots, base, caps, writeScope, patchPermit)).result;
         })
     );
   }
@@ -1920,7 +1922,18 @@ async function runParsedPatch(
   roots: readonly Root[],
   base: { real: string; virtual: string },
   caps?: Capabilities,
-  writeScope?: readonly string[]
+  writeScope?: readonly string[],
+  patchPermit?: string
+): Promise<ParsedPatchRun> {
+  return serializeEngineeringPatch(() => runParsedPatchInner(args, roots, base, caps, writeScope, patchPermit));
+}
+async function runParsedPatchInner(
+  args: { patch: string; hunks: Hunk[]; workdir: string | null; environmentId: string | null },
+  roots: readonly Root[],
+  base: { real: string; virtual: string },
+  caps?: Capabilities,
+  writeScope?: readonly string[],
+  patchPermit?: string
 ): Promise<ParsedPatchRun> {
   if (caps !== undefined) {
     // Product permission gates around the otherwise ported Codex patch runtime. exec_command's
@@ -1981,13 +1994,20 @@ async function runParsedPatch(
       return { result: fail(friendlyError(error)), content: null, exitCode: null };
     }
   }
+  let admission: Awaited<ReturnType<typeof admitEngineeringPatch>> = null;
+  try {
+    if (resolution.fs === localFs) admission = await admitEngineeringPatch(roots, effectiveArgs.hunks, spelled => resolution.resolve(spelled, effectiveBase.real), patchPermit);
+  } catch (error) {
+    return { result: fail(safePatchOutput(friendlyError(error), resolution)), content: null, exitCode: null };
+  }
   // Upstream's default update mode splits on LF only: lines outside a hunk keep their CR while
   // the hunk's context and new lines lose it, so one edit leaves a CRLF file with mixed endings
   // (and a context-only move under Move alone would rewrite bytes). Keep each file's own endings.
   const patchUpdateMode = 'preserve_line_endings';
 
+  let verified: Awaited<ReturnType<typeof verifyApplyPatchArgs>>;
   try {
-    await verifyApplyPatchArgs(
+    verified = await verifyApplyPatchArgs(
       effectiveArgs,
       effectiveBase.real,
       patchUpdateMode,
@@ -2012,6 +2032,8 @@ async function runParsedPatch(
   }
 
   await checkpointBeforePatch([...resolution.virtualPaths.keys()]);
+  try { await admission?.recordIntent(verified.finalFiles); }
+  catch(error){ admission?.recordFailure(); return {result:fail(safePatchOutput(friendlyError(error),resolution)),content:null,exitCode:null}; }
   const execution = await executeApplyPatch({
     patch: effectiveArgs.patch,
     cwd: effectiveBase.real,
@@ -2020,10 +2042,20 @@ async function runParsedPatch(
     fs: resolution.fs
   });
   let rollbackNote = '';
+  let receiptFailure=false;
+  if(execution.exitCode===0&&admission&&!execution.delta.exact){
+    receiptFailure=true;
+    rollbackNote='Patch result is not exact; stop and reconcile recorded LinkQ hashes before continuing.';
+  }
   if (execution.exitCode !== 0 && rollbackSnapshots !== null) {
     const rollback = await rollbackFailedPatch(rollbackSnapshots, execution.delta, resolution.fs);
     rollbackNote = rollback.note;
   }
+  if (execution.exitCode === 0 && execution.delta.exact && admission) {
+    try { await admission.recordSuccess(expectedPatchStates(new Map(), execution.delta)); }
+    catch (error) { receiptFailure=true; rollbackNote = 'Patch applied, but LinkQ receipt could not be refreshed; stop and reconcile: ' + friendlyError(error); }
+  }
+  if(execution.exitCode!==0||receiptFailure)admission?.recordFailure();
   const stdout = safePatchOutput(execution.stdout, resolution);
   const stderr = safePatchOutput(`${execution.stderr}${rollbackNote ? `${execution.stderr.endsWith('\n') || execution.stderr === '' ? '' : '\n'}${rollbackNote}\n` : ''}`, resolution);
   const aggregatedOutput = `${stdout}${stderr}`;
@@ -2044,7 +2076,7 @@ async function runParsedPatch(
     ? recordedChanges.map(({ before, after }) => ({ before, after })) : undefined);
   logInfo(`tool apply_patch (${execution.delta.changes.length} file(s), exit ${execution.exitCode})`);
   return {
-    result: execution.exitCode === 0 ? ok(content) : fail(content),
+    result: execution.exitCode === 0 && !receiptFailure ? ok(content) : fail(content),
     content,
     exitCode: execution.exitCode
   };

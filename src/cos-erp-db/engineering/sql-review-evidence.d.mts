@@ -1,0 +1,2 @@
+export function extractReviewEvidence(raw:{text:string;sha256:string},script:{text:string;sha256:string},request:{ranges:number[][];tableIndex:number;group:string;variant:string;baseline:string;metrics:string[]}):any;
+export function inspectReviewEvidence(rawPath:string,scriptPath:string,request:{ranges:number[][];tableIndex:number;group:string;variant:string;baseline:string;metrics:string[]}):Promise<any>;

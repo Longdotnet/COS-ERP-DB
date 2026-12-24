@@ -75,6 +75,7 @@ export const MAIN_TEXTS = [
   'Import Skill folder',
   'Markdown skills',
   'Choose a project folder for ChatGPT',
+  'Select an approved local LinkQ source root',
   'Select the tunnel executable',
   'Programs',
   'Attach files',

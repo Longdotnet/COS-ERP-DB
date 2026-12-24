@@ -12,7 +12,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { Handoff } from '../../shared/session.js';
 import { continuationMarkerOf, unescapeMarkdown } from '../../shared/session.js';
 import { logInfo } from '../logger.js';
+import { getSessionProject, resolveProjectEngineeringWorkflow, serverRootOf } from '../projects.js';
 import { getSession, readSessionPlan, readSessionUserRequests, saveHandoff } from './store.js';
+import { detectMappedLinkqWorkspace } from '../../cos-erp-db/engineering/profiles/linkq.js';
 import type { UserRequest } from '../../shared/user-requests.js';
 import { destinationContinuationMarker } from './handoff-prompt.js';
 import { MAX_CHATGPT_MESSAGE_CHARS, userPromptText } from '../../shared/user-prompt.js';
@@ -197,11 +199,19 @@ export async function prepareHandoff(input: PrepareHandoffInput): Promise<Handof
   if (!text) throw new Error('A handoff cannot be empty');
   const summary = await getSession(input.sessionId);
   if (!summary) throw new Error('That session no longer exists');
+  const project = await getSessionProject(input.sessionId).catch(() => null);
+  const mapped = project && !serverRootOf(project.virtual) && await detectMappedLinkqWorkspace(project.real);
+  const workflowNotice = mapped || /\b(?:LinkQ|LINKQ_PATCH_CONTRACT_REQUIRED|contract_check|patchPermit)\b|[\\/]source-control-mapping[\\/]/i.test(text)
+    ? 'For mapped LinkQ work, verify the actual owning project and current workflow with engineering context before using task or admission steps from the brief. In Standard, verify the current source and continue with ordinary Core edits. No Engineering task recovery is required. In Guided, preserve the existing task and baseline.\n\n'
+    : '';
+  const modeNotice = mapped && await resolveProjectEngineeringWorkflow(summary.projectId ?? null, project.real) === 'standard'
+    ? 'The selected LinkQ project used Standard when this handoff was captured.\n\n'
+    : '';
   // Freeze the actual saved plan with the brief. A pointer to the removed session
   // tool cannot supply it to the replacement model. Budget this same snapshot once.
   const planNotice = handoffPlanNotice(await readSessionPlan(input.sessionId)) +
     handoffUserRequestsNotice(await readSessionUserRequests(input.sessionId));
-  const overhead = resumeBootstrapText('', input.continuationToken).length + planNotice.length;
+  const overhead = resumeBootstrapText('', input.continuationToken).length + planNotice.length + workflowNotice.length + modeNotice.length;
   text = boundBrief(text, MAX_CHATGPT_MESSAGE_CHARS - overhead);
   // Checked again here, and not only at the bridge route that can word the refusal well,
   // because this is the one function that writes a handoff to disk. A stub that reaches the
@@ -217,7 +227,7 @@ export async function prepareHandoff(input: PrepareHandoffInput): Promise<Handof
     id: newHandoffId(),
     sessionId: input.sessionId,
     createdAt: Date.now(),
-    text: text + planNotice,
+    text: workflowNotice + modeNotice + text + planNotice,
     sourceEvents: input.sourceEvents ?? summary.events,
     sourceTokens: input.sourceTokens ?? summary.estimatedTokens,
     // The working folder is deliberately not here. It belongs to the durable local session

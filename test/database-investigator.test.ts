@@ -342,8 +342,25 @@ describe('database investigator SQL Server checks', () => {
         expect.objectContaining({ kind: 'sql-call', line: 2, matchedTerm: 'Sp_LoadUngVien', confidence: 'high' }),
         expect.objectContaining({ kind: 'table-reference', line: 3, matchedTerm: 'L09TDDMUNGVIEN' })
       ]));
+      expect(await scanSourceTraceRoot(root, '/src-net10-1.0.0', {
+        field: 'Ma_UvTd', table: 'L09TDDMUNGVIEN', consumers: ['Sp_LoadUngVien']
+      }, { batchSize: 1 })).toEqual(traced);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
+  });
+
+  it('preserves serial match ordering and match cap across batched files', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'cos-db-trace-batch-'));
+    try {
+      await Promise.all(Array.from({ length: 18 }, (_, i) => writeFile(path.join(root, String(i).padStart(2, '0') + '.sql'), Array.from({ length: 25 }, () => 'EXEC sp_Copy_Data;').join('\n'))));
+      const terms = { field: '', table: '', consumers: ['sp_Copy_Data'] };
+      const serial = await scanSourceTraceRoot(root, '/fixture', terms, { batchSize: 1 });
+      const concurrent = await scanSourceTraceRoot(root, '/fixture', terms);
+      expect(concurrent).toEqual(serial);
+      expect(concurrent.matches).toHaveLength(300);
+      expect(concurrent.searchedFiles).toBe(12);
+      expect(concurrent.truncated).toBe(true);
+    } finally { await rm(root, { recursive: true, force: true }); }
   });
 });

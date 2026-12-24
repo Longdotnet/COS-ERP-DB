@@ -25,6 +25,7 @@ import type { ResolvedEngineeringLineage } from './lineage.js';
 import { engineeringKnowledgeScope } from './lineage.js';
 import { mutateEngineeringScope, readEngineeringScope } from './store.js';
 import { getEngineeringTasks } from './task-service.js';
+import { findPhaseOwner } from './adaptive-phase-guard.js';
 import { getIncidentOutcomes, incidentOutcomeTechnicalBasisHash } from '../knowledge/outcome-service.js';
 import {
   commandMatchesEngineeringValidationPurpose,
@@ -145,6 +146,23 @@ export async function captureEngineeringTaskFiles(
   resolved: ResolvedEngineeringLineage,
   roots: readonly Root[]
 ): Promise<EngineeringVerificationFileSnapshot[]> {
+  const phase = findPhaseOwner(await readEngineeringScope(resolved.lineage), task.key)?.phase;
+  if (phase && task.implementationContract) {
+    // Phase regression includes unchanged shared source, not fake changedFiles.
+    const snapshots = await Promise.all(phase.files.map(async requested => {
+      const file = await resolvePath(roots, requested, { allowMissing: true, base: resolved.workspace.virtual });
+      if (!isContained(resolved.workspace.real, file.real)) throw new Error('Phase verification file outside project: ' + requested);
+      const sha256 = await fs.stat(file.real).then(async stat => {
+        if (!stat.isFile() || stat.size > 8 * 1024 * 1024) throw new Error('Phase verification needs a bounded source file: ' + requested);
+        return knowledgeSha256(await fs.readFile(file.real));
+      }).catch(error => {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+        throw error;
+      });
+      return { path: file.virtual, sha256 };
+    }));
+    return snapshots.sort((a, b) => a.path.localeCompare(b.path));
+  }
   if (!task.changedFiles.length) {
     throw new Error('ENGINEERING_VALIDATION_REQUIRES_CHANGED_FILES: record the implementation files in the Engineering Task Packet before machine validation');
   }

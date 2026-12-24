@@ -325,17 +325,75 @@ async function currentFileHash(evidence: KnowledgeEvidence, roots: readonly Root
   return knowledgeSha256(await fs.readFile(resolved.real));
 }
 
-export async function verifyKnowledgeEvidence(input: {
+type VerifyInput = {
   scope: string;
   evidence: Array<{ evidenceId: string; contentHash?: string }>;
-}, roots: readonly Root[]): Promise<KnowledgeVerifyResult> {
+};
+type FileVerificationPass = {
+  files: Map<string, Promise<string>>;
+  generations: Map<string, string>;
+  indices: Map<string, { snapshot: Awaited<ReturnType<typeof readKnowledgeScope>>; indexed: Map<string, KnowledgeEvidence> }>;
+  changed: boolean;
+};
+
+// A pass is intentionally invocation-scoped, not a persisted freshness cache.
+// Final recheck reads actual bytes again; DB evidence is always queried live.
+export function createKnowledgeVerificationPass(roots: readonly Root[]) {
+  const pass: FileVerificationPass = { files: new Map(), generations: new Map(), indices: new Map(), changed: false };
+  return {
+    verify: (input: VerifyInput) => verifyKnowledgeEvidenceInternal(input, roots, pass),
+    recheck: async () => {
+      if (pass.changed) return false;
+      for (const [scope, generation] of pass.generations) {
+        if ((await readKnowledgeScope(scope)).generation !== generation) return false;
+      }
+      const matches = await mapWithConcurrency([...pass.files], VERIFY_CONCURRENCY, async ([requestedPath, previous]) => {
+        try {
+          const resolved = await resolvePath(roots, requestedPath);
+          const stat = await fs.stat(resolved.real);
+          if (!stat.isFile() || stat.size > MAX_VERIFY_SOURCE_BYTES) return false;
+          return knowledgeSha256(await fs.readFile(resolved.real)) === await previous;
+        } catch { return false; }
+      });
+      return matches.every(Boolean);
+    }
+  };
+}
+
+export async function verifyKnowledgeEvidence(input: VerifyInput, roots: readonly Root[]): Promise<KnowledgeVerifyResult> {
+  return verifyKnowledgeEvidenceInternal(input, roots);
+}
+
+async function verifyKnowledgeEvidenceInternal(input: VerifyInput, roots: readonly Root[], pass?: FileVerificationPass): Promise<KnowledgeVerifyResult> {
   const started = performance.now();
   const scope = normalizeScope(input.scope);
   if (!input.evidence.length || input.evidence.length > MAX_GET_IDS) {
     throw new Error('Knowledge verify requires 1 to ' + MAX_GET_IDS + ' evidence references.');
   }
   const snapshot = await readKnowledgeScope(scope);
-  const indexed = new Map(snapshot.evidence.map(item => [item.id, item]));
+  if (pass) {
+    const previous = pass.generations.get(scope);
+    if (previous !== undefined && previous !== snapshot.generation) pass.changed = true;
+    pass.generations.set(scope, snapshot.generation);
+  }
+  const priorIndex = pass?.indices.get(scope);
+  const indexed = priorIndex?.snapshot === snapshot ? priorIndex.indexed : new Map(snapshot.evidence.map(item => [item.id, item]));
+  pass?.indices.set(scope, { snapshot, indexed });
+  // All chunks of one exact path share a single fresh byte read within this
+  // verification request. Never cache database results or cross-call freshness.
+  const fileHashes = pass?.files ?? new Map<string, Promise<string>>();
+  let computed = 0;
+  const hashFile = (evidence: KnowledgeEvidence) => {
+    const key = evidence.locator.path;
+    if (!key) return currentFileHash(evidence, roots);
+    let pending = fileHashes.get(key);
+    if (!pending) {
+      pending = currentFileHash(evidence, roots);
+      fileHashes.set(key, pending);
+      computed++;
+    }
+    return pending;
+  };
   const results = await mapWithConcurrency(input.evidence, VERIFY_CONCURRENCY, async requested => {
     const evidence = indexed.get(requested.evidenceId);
     if (!evidence) {
@@ -361,7 +419,7 @@ export async function verifyKnowledgeEvidence(input: {
     try {
       const currentSourceHash = evidence.kind === 'database'
         ? await currentDatabaseEvidenceSourceHash(evidence.locator)
-        : await currentFileHash(evidence, roots);
+        : await hashFile(evidence);
       if (currentSourceHash === null) {
         return {
           evidenceId: evidence.id,
@@ -404,6 +462,7 @@ export async function verifyKnowledgeEvidence(input: {
   const elapsedMs = Math.max(0, Math.round(performance.now() - started));
   recordEngineeringPerformance('knowledge.verify', elapsedMs, {
     references: input.evidence.length,
+    fileHashesComputed: computed,
     current: results.filter(item => item.status === 'current').length
   });
   return {

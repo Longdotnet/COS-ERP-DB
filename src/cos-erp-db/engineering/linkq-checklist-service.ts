@@ -11,12 +11,13 @@ import type { ResolvedEngineeringLineage } from './lineage.js';
 import { mutateEngineeringScope, readEngineeringScope } from './store.js';
 import { getEngineeringTasks } from './task-service.js';
 import { getEngineeringVerifications } from './verification-service.js';
+import { verifyTaskSemanticReviews } from './semantic-review-service.js';
 
 type Assurance = Pick<EngineeringQualityGateResult['assurance'], 'referenceBindingsVerified' | 'evidenceFreshnessVerified' | 'solutionReviewVerified' | 'deliberationVerified' | 'impactReviewVerified' | 'commandVerifications' | 'scaleVerification'>;
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
 // Applicability comes from the existing contract and observed file plan, not a caller-supplied N/A checkbox.
-function applicability(task: EngineeringTask, id: LinkqCriterion['id']): string | null {
+function applicability(task: EngineeringTask, id: LinkqCriterion['id'], phaseVerification = false): string | null {
   const contract = task.implementationContract;
   if (!contract) return null;
   const p = contract.plan;
@@ -29,7 +30,8 @@ function applicability(task: EngineeringTask, id: LinkqCriterion['id']): string 
     case 'Q02': return !csharp && !p.owningProject && ['sql_only', 'investigation'].includes(p.mode) ? 'Không có owning C# project trong contract: ' + p.runtime : null;
     case 'Q03': case 'Q14': return p.database.status === 'not_applicable' ? 'Contract không yêu cầu DB: ' + p.database.reason : null;
     case 'Q06': case 'Q07': return !task.workbookBindings.length ? 'Không có XLSX TLGP gắn với task; yêu cầu khác vẫn phải review ở Q10.' : null;
-    case 'Q19': case 'Q23': case 'Q27': case 'Q29': return !changes && p.mode === 'investigation' ? 'Task điều tra, contract không có file triển khai.' : null;
+    case 'Q27': return !changes && p.mode === 'investigation' && !phaseVerification ? 'Task điều tra, contract không có file triển khai.' : null;
+    case 'Q19': case 'Q23': case 'Q29': return !changes && p.mode === 'investigation' ? 'Task điều tra, contract không có file triển khai.' : null;
     case 'Q20': case 'Q26': return !csharp ? 'Không thay đổi C#/project/resource theo contract.' : null;
     case 'Q21': return !contract.files.some(f => /\.cs$/i.test(f.path)) ? 'Không thay đổi file C#.' : null;
     case 'Q22': return p.form.kind === 'none' && !contract.files.some(f => f.layer === 'form' || /\.designer\.cs$|\.resx$/i.test(f.path)) ? 'Không sửa form: ' + p.form.reason : null;
@@ -104,6 +106,19 @@ function anchorError(task: EngineeringTask, row: LinkqChecklistAssessment, recor
     if (!required.size && !row.evidence.some(e => e.kind === 'database') && !sources.some(s => s.role === 'target')) return 'Anchor the analogue exception evidence.';
   }
   if (row.id === 'Q21' && (![...paths].some(p => /\.cs$/i.test(p)) || !sources.some(s => s.role === 'analogue'))) return 'Anchor actual C# diff and native analogue.';
+  const templateForms = contract.files.filter(f => f.nativeFormTemplate);
+  if (row.id === 'Q21' && templateForms.length) {
+    const codeForms = templateForms.flatMap(f => {
+      const code = contract.files.find(c => c.realIdentity === f.realIdentity.replace(/\.designer\.cs$/i, '.cs'));
+      return code ? [{ code, template: f.nativeFormTemplate! }] : [];
+    });
+    if (codeForms.some(f => !paths.has(f.code.path) || !sources.some(s => s.path === f.template.code))) {
+      return 'Anchor every new/rebuilt code-behind and its exact bound native code template, not an unrelated analogue.';
+    }
+    if (codeForms.length && !row.checks?.some(c => c.level === 'static' && c.scope === 'code_convention')) {
+      return 'Record concrete code_convention comparison of lifecycle, binding, lookup, native reuse and data-layer responsibilities.';
+    }
+  }
   if (row.id === 'Q24' && (![...paths].some(p => /\.sql$/i.test(p)) || !row.evidence.some(e => e.kind === 'database'))) return 'Anchor actual SQL script and database contract.';
   if (row.id === 'Q25' && (scriptPaths.length !== 2 || scriptPaths.some(p => !paths.has(p)) || !row.evidence.some(e => e.kind === 'database'))) {
     return 'Anchor both actual BACKUP and NEW scripts and their database contract.';
@@ -116,6 +131,14 @@ function anchorError(task: EngineeringTask, row: LinkqChecklistAssessment, recor
   const designerChanged = contract.plan.form.kind === 'new' || contract.files.some(f => /\.designer\.cs$|\.resx$/i.test(f.path));
   if (row.id === 'Q22' && designerChanged && (!receipt || !row.checks?.some(c => c.level === 'runtime'))) {
     return 'New or changed Designer/resource requires runtime Designer/load evidence; static review alone remains pending.';
+  }
+  if (row.id === 'Q22' && templateForms.length) {
+    if (templateForms.some(f => !paths.has(f.path) || !sources.some(s => s.path === f.nativeFormTemplate!.designer))) {
+      return 'Anchor every new/rebuilt Designer and its exact bound native Designer template.';
+    }
+    if (!row.checks?.some(c => c.level === 'runtime' && c.scope === 'designer_roundtrip')) {
+      return 'New/rebuilt forms require actual Designer open/edit/save/reopen or design-time serialization evidence (designer_roundtrip); build or constructor smoke alone is insufficient.';
+    }
   }
   if (row.id === 'Q28' && task.largeDataRisk && (!row.evidence.some(e => e.kind === 'verification' && records.some(r => r.id === e.id && r.scale?.level === 'runtime')) || !row.checks?.some(c => c.level === 'runtime'))) {
     return 'Large-data SQL review requires runtime evidence and measured checks.';
@@ -188,16 +211,22 @@ export async function putLinkqChecklist(resolved: ResolvedEngineeringLineage, ra
   const scriptPaths = await deliveryPaths(task, resolved, roots);
   const records = await getEngineeringVerifications(resolved.lineage, task.key);
   const runtimeIds = await runtimeReceiptIds(task, resolved, roots, records);
+  const phaseVerification = (await readEngineeringScope(resolved.lineage)).adaptivePhasePlans?.some(p => p.phases.some(x => x.taskKey === task.key)) ?? false;
   const ids = new Set<string>();
   for (const row of request.assessments) {
     if (ids.has(row.id)) throw new Error('Duplicate checklist criterion: ' + row.id);
     ids.add(row.id);
-    if (applicability(task, row.id)) throw new Error('Criterion is automatically not applicable: ' + row.id);
+    if (applicability(task, row.id, phaseVerification)) throw new Error('Criterion is automatically not applicable: ' + row.id);
     const error = anchorError(task, row, records, scriptPaths, runtimeIds);
     if (error) throw new Error(row.id + ': ' + error);
   }
+  if(request.assessments.some(row=>['Q21','Q23'].includes(row.id)&&row.status==='reviewed')||request.semanticReviews?.length){
+    const semantic=await verifyTaskSemanticReviews(resolved,task,roots,checked.semanticReviewPaths??[],request.semanticReviews);
+    if(!semantic.current)throw new Error('LINKQ_SEMANTIC_REVIEW_REQUIRED: '+semantic.errors.join(' '));
+  }
   const review: LinkqChecklistReview = { version: 1, taskKey: task.key, taskRevision: task.revision,
-    capturedAt: new Date().toISOString(), basisHash: basis(task, files), files, assessments: request.assessments };
+    capturedAt: new Date().toISOString(), basisHash: basis(task, files), files, assessments: request.assessments,
+    ...(request.semanticReviews?{semanticReviews:request.semanticReviews}:{}) };
   await mutateEngineeringScope(resolved.lineage, async current => {
     const latest = current.tasks.find(t => t.key === task.key);
     if (!latest || latest.revision !== task.revision || basis(latest, await captureFiles(resolved, latest, roots)) !== review.basisHash) {
@@ -243,13 +272,18 @@ async function owningBuild(task: EngineeringTask, resolved: ResolvedEngineeringL
 
 export async function evaluateLinkqChecklist(
   lineage: EngineeringProjectLineage, task: EngineeringTask, resolved: ResolvedEngineeringLineage | null, roots: readonly Root[],
-  contractReady: boolean, assurance: Assurance, records: readonly EngineeringVerificationRecord[]
+  contractReady: boolean, assurance: Assurance, records: readonly EngineeringVerificationRecord[], semanticReviewPaths:readonly string[]=[]
 ): Promise<LinkqChecklistResult> {
-  const review = (await readEngineeringScope(lineage)).linkqChecklistReviews?.find(r => r.taskKey === task.key);
+  const snapshot = await readEngineeringScope(lineage);
+  const review = snapshot.linkqChecklistReviews?.find(r => r.taskKey === task.key);
+  const phaseVerification = snapshot.adaptivePhasePlans?.some(p => p.phases.some(x => x.taskKey === task.key)) ?? false;
   let reviewCurrent = false;
   if (review && resolved && contractReady && review.taskRevision === task.revision) {
     try { reviewCurrent = basis(task, await captureFiles(resolved, task, roots)) === review.basisHash; } catch { /* stale */ }
   }
+  const semantic = resolved
+    ? await verifyTaskSemanticReviews(resolved,task,roots,semanticReviewPaths,reviewCurrent?review?.semanticReviews:undefined)
+    : {current:!semanticReviewPaths.length,errors:['Semantic review workspace unavailable.']};
   const ids = new Set(assurance.commandVerifications.filter(r => r.status === 'current-pass' && r.verificationId).map(r => r.verificationId!));
   if (assurance.scaleVerification.status === 'current-runtime' && assurance.scaleVerification.verificationId) ids.add(assurance.scaleVerification.verificationId);
   const builds = resolved && !applicability(task, 'Q26') ? await owningBuild(task, resolved, roots, records, ids) : new Set<string>();
@@ -271,13 +305,15 @@ export async function evaluateLinkqChecklist(
       Q16: 'Current structural deliberation basis, not correctness of the selected solution.',
       Q17: 'Current solution review and no recorded unresolved questions; human decision authorship is not proven.',
       Q19: 'Declared planned/reported file deltas, not a scan of every TFVC pending change.',
+      Q21: 'Native template base/type and bound code comparison for new/rebuilt forms; readability and reuse remain semantic review.',
+      Q22: 'Native Designer structural omissions checked by post-code contract; actual design-time round-trip still requires task-bound execution and agent evidence.',
       Q25: 'Distinct declared script file deltas; content and rollback correctness require review.',
       Q26: 'Current successful build receipt with explicit owning project or solution membership; configuration/output review remains semantic.',
       Q28: 'Current task-bound runtime SQL scale receipt when large-data risk is declared.'
     };
     const base = { id: c.id, title: c.title, rules: c.rules, check: c.check,
       machineDetail: details[c.id] ?? 'Semantic assessment only; no automatic proof of this criterion.' };
-    const na = applicability(task, c.id);
+    const na = applicability(task, c.id, phaseVerification);
     if (na) return { ...base, status: 'not_applicable', machine: 'not_applicable', machineDetail: 'Applicability derived from contract.', note: na, evidence: [] };
     const r = reviewCurrent ? review?.assessments.find(a => a.id === c.id) : undefined;
     let machine: LinkqChecklistRow['machine'] = 'not_checked';
@@ -288,6 +324,12 @@ export async function evaluateLinkqChecklist(
     if (c.id === 'Q16') machine = assurance.deliberationVerified && contractReady ? 'current' : 'blocked';
     if (c.id === 'Q17') machine = assurance.solutionReviewVerified && contractReady && !task.openQuestions.length ? 'current' : 'blocked';
     if (c.id === 'Q26') machine = builds.size ? 'current' : 'missing';
+    if (['Q21','Q23'].includes(c.id) && (semanticReviewPaths.length||review?.semanticReviews?.length)) {
+      if(!semantic.current)return {...base,status:'pending',machine:'missing',
+        machineDetail:'Current task-bound Roslyn review receipt and dispositions required.',
+        note:semantic.errors.slice(0,10).join(' '),evidence:r?.evidence??[],checks:r?.checks};
+      machine='current';
+    }
     if (c.id === 'Q28' && task.largeDataRisk) machine = assurance.scaleVerification.status === 'current-runtime' ? 'current'
       : ['current-fail', 'stale'].includes(assurance.scaleVerification.status) ? 'blocked' : 'missing';
     const staleReceipt = r?.status === 'reviewed' && r.evidence.some(e => e.kind === 'verification' && !ids.has(e.id));
@@ -323,6 +365,7 @@ export async function checklistStillCurrent(resolved: ResolvedEngineeringLineage
     const latest = snapshot.tasks.find(t => t.key === task.key);
     const review = snapshot.linkqChecklistReviews?.find(r => r.taskKey === task.key);
     return Boolean(latest && review && latest.revision === task.revision && digest(review) === expectedDigest
-      && basis(latest, await captureFiles(resolved, latest, roots)) === review.basisHash);
+      && basis(latest, await captureFiles(resolved, latest, roots)) === review.basisHash
+      && (await verifyTaskSemanticReviews(resolved,latest,roots,[],review.semanticReviews)).current);
   } catch { return false; }
 }

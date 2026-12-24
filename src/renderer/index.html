@@ -59,6 +59,7 @@
         </button>
         <button data-tab="general" type="button"><i class="ico ph ph-sliders-horizontal" aria-hidden="true"></i>General</button>
         <button data-tab="appearance" type="button"><i class="ico ph ph-sun" aria-hidden="true"></i>Appearance</button>
+        <button data-tab="linkq-engineering" type="button"><i class="ico ph ph-folder" aria-hidden="true"></i>LinkQ Engineering</button>
         <div class="tabs-group" role="group" aria-labelledby="tabsAgentsLabel">
           <span class="tabs-group-label" id="tabsAgentsLabel">Agents</span>
           <button data-tab="agents-goal" type="button"><i class="ico ph ph-arrows-clockwise" aria-hidden="true"></i>Goal &amp; Loop</button>
@@ -598,6 +599,27 @@
                 </section>
               </div>
             </div>
+          </div>
+        </section>
+
+        <section class="panel appearance-panel scroll" data-panel="linkq-engineering" aria-labelledby="linkqEngineeringTitle">
+          <div class="appearance-content settings-page-content">
+            <header class="settings-page-head appearance-page-head"><div><h1 id="linkqEngineeringTitle">LinkQ Engineering</h1><p>Choose a coding workflow for each LinkQ source root.</p></div></header>
+            <section class="appearance-section">
+              <header class="settings-section-head">
+                <div><h2>LinkQ source roots</h2><p>Guided requires Engineering admission and quality gates. Standard uses workspace permissions for ordinary source edits.</p></div>
+                <span class="workspace-section-actions">
+                  <button class="btn" id="chooseLinkqEngineeringRoot" type="button">Select source folder</button>
+                  <button class="btn" id="refreshLinkqEngineeringRoots" type="button">Refresh</button>
+                </span>
+              </header>
+              <div class="settings-surface pane appearance-settings-card">
+                <div class="setting linkq-root-search"><input id="linkqEngineeringFilter" type="search" placeholder="Search source folders…" aria-label="Search source folders…" autocomplete="off" spellcheck="false" /></div>
+                <div id="projectEngineeringWorkflows"></div>
+                <p class="empty" id="projectEngineeringWorkflowStatus" role="status">Loading projects…</p>
+              </div>
+              <p class="muted" id="linkqEngineeringScanLimited" hidden>Discovery is bounded. Select an approved source folder if it is missing.</p>
+            </section>
           </div>
         </section>
 

@@ -1,5 +1,6 @@
 import type { EngineeringImplementationContract } from './implementation-contract.js';
 import type { LinkqChecklistReview, LinkqChecklistResult } from './linkq-checklist.js';
+import type { AdaptivePhasePlan } from './adaptive-phase-schema.js';
 
 export type EngineeringConventionClassification =
   | 'convention'
@@ -387,6 +388,9 @@ export interface EngineeringScopeSnapshot {
   conventionRevisions: EngineeringConvention[];
   verifications: EngineeringVerificationRecord[];
   linkqChecklistReviews?: LinkqChecklistReview[];
+  semanticReceipts?: import('./semantic-review-schema.js').SemanticReceipt[];
+  patchJournals?: import('./implementation-contract.js').EngineeringPatchJournal[];
+  adaptivePhasePlans?: AdaptivePhasePlan[];
 }
 
 export interface EngineeringConventionSearchHit {
@@ -427,6 +431,8 @@ export interface EngineeringQualityGateResult {
   status: EngineeringQualityGateStatus;
   blockers: string[];
   attention: string[];
+  codeReview?: string[];
+  semanticReviewPaths?: string[];
   linkqChecklist?: LinkqChecklistResult;
   assurance: {
     evidenceFreshnessVerified: boolean;

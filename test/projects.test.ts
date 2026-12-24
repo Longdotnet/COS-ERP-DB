@@ -9,6 +9,7 @@ import { flushDurable, initDurableStore, resetDurableForTests, writeDurableNow }
 import { createSession, getSession, initSessionStore, moveSessionProject, rebindSession, resetSessionStoreForTests, setSessionOrigin } from '../src/main/session/store.js';
 import { addProject, armProjectCreate, assignSessionProject, bindChatToLinkedProject, claimProjectCreate, completeProjectCreate, failProjectCreate, getProject, getSessionProject, inheritSessionProject, listProjects, markProjectGone, moveChatToProject, moveChatWithGroup, pendingProjectCreates, PROJECT_CREATE_ARMED_MS, PROJECT_CREATE_CLAIM_MS, projectWorkspace, removeProject, retryProjectCreate, sessionSecretsShieldOff, setProjectColor, setProjectSecretsShieldOff } from '../src/main/projects.js';
 import { validateNewRoot } from '../src/main/sandbox.js';
+import { listLinkqEngineeringRoots, listProjectEngineeringWorkflows, resolveProjectEngineeringWorkflow, setLinkqEngineeringRootWorkflow, setProjectEngineeringWorkflow } from '../src/main/projects.js';
 import { resetWorkspaces, setWorkspaceFor } from '../src/main/workspace.js';
 import { onLog } from '../src/main/logger.js';
 
@@ -37,6 +38,145 @@ it('persists one project per canonical directory and validates approved director
   await expect(addProject('first')).rejects.toThrow(/absolute/);
   resetDurableForTests(); initDurableStore(directory);
   expect(await listProjects()).toEqual([one]);
+});
+
+it('persists the project workflow and reports mapped admission separately from workspace authority', async () => {
+  const mapped = path.join(approved, 'Source-Control-Mapping', 'LinkQ');
+  await fs.mkdir(mapped, { recursive: true });
+  const first = await addProject(mapped);
+  const second = await addProject(path.join(approved, 'second'));
+  expect(await resolveProjectEngineeringWorkflow(first.id)).toBe('guided');
+  expect(await setProjectEngineeringWorkflow(first.id, 'standard')).toMatchObject({
+    id: first.id, mode: 'standard', mappedSourceAdmission: false, available: true
+  });
+  expect(await resolveProjectEngineeringWorkflow(second.id, first.path)).toBe('guided');
+  expect(await resolveProjectEngineeringWorkflow(null, first.path)).toBe('standard');
+  expect(await resolveProjectEngineeringWorkflow(null, approved)).toBe('guided');
+  expect(await projectWorkspace(first.id)).toMatchObject({ real: first.path });
+  resetDurableForTests(); initDurableStore(directory);
+  expect(await listProjectEngineeringWorkflows()).toEqual(expect.arrayContaining([
+    expect.objectContaining({ id: first.id, mode: 'standard', mappedSourceAdmission: false }),
+    expect.objectContaining({ id: second.id, mode: 'guided' })
+  ]));
+  await expect(setProjectEngineeringWorkflow(first.id, 'off' as any)).rejects.toThrow();
+  expect(await setProjectEngineeringWorkflow(first.id, 'guided')).toMatchObject({ mode: 'guided', mappedSourceAdmission: true });
+  expect(await getProject(first.id)).toEqual(first);
+});
+
+it('discovers exact LinkQ solution roots independently of the sidebar and persists source preferences', async () => {
+  const mapping = path.join(approved, 'Source-Control-Mapping');
+  const namHung = path.join(mapping, 'Cus2016', 'NamHung', 'src4.8');
+  const other = path.join(mapping, 'Cus2026', 'Other', 'src4.8');
+  const legacy = path.join(mapping, 'Cus2013', 'Legacy');
+  const unapproved = path.join(directory, 'Source-Control-Mapping', 'Outside');
+  for (const folder of [namHung, other, legacy, unapproved]) {
+    await fs.mkdir(path.join(folder, 'Modules'), { recursive: true });
+    await fs.writeFile(path.join(folder, 'Customer.slnx'), '<Solution/>');
+    await fs.writeFile(path.join(folder, 'Modules', 'LinkQ.Modules.Test.csproj'), '<Project/>');
+  }
+  const bound = await addProject(legacy);
+  await setProjectEngineeringWorkflow(bound.id, 'standard');
+  const first = await listLinkqEngineeringRoots();
+  expect(first.roots.map(row => row.path)).toEqual([legacy, namHung, other]);
+  expect(first.roots.find(row => row.path === legacy)?.mode).toBe('standard');
+  expect(first.roots.find(row => row.path === namHung)?.mode).toBe('guided');
+  expect(await listProjects()).toHaveLength(1);
+  const { createRegistrar } = await import('../src/main/mcp/kernel.js');
+  const { registerEngineeringTool } = await import('../src/cos-erp-db/mcp/engineering-tool.js');
+  const { emptyEvidence, runInCallContext } = await import('../src/main/mcp/call-context.js');
+  const { DEFAULT_CAPABILITIES } = await import('../src/shared/types.js');
+  const registrar = createRegistrar(null, {
+    roots: [{ name: 'work', path: approved }],
+    caps: { ...DEFAULT_CAPABILITIES, read: true }, readOnly: true,
+    sessionTools: false, agentTools: false
+  }, 'core');
+  let invoke!: (args: any) => Promise<import('../src/main/mcp/kernel.js').ToolResult>;
+  registrar.register = ((_name, _config, handler) => { invoke = handler; }) as typeof registrar.register;
+  registerEngineeringTool(registrar);
+  const context = (projectRoot?: string) => runInCallContext({
+    startedAt: Date.now(), transportKey: null, agent: null, allowUnattributed: false,
+    caller: { transportKey: null, requestId: null, conversationId: randomOwner },
+    outcome: null, evidence: emptyEvidence()
+  } as import('../src/main/mcp/call-context.js').CallContext, () => invoke({ action: 'context', ...(projectRoot ? { projectRoot } : {}) }));
+  const randomOwner = randomUUID();
+  const guided = (await context(namHung)).structuredContent;
+  expect(guided).toMatchObject({ workflowMode: 'guided', sourceAdmissionRequired: true, lineage: { profile: 'linkq', projectId: null }, policy: expect.any(String) });
+  expect(await setLinkqEngineeringRootWorkflow(namHung, 'standard')).toMatchObject({ path: namHung, mode: 'standard', available: true });
+  const standard = (await context(namHung)).structuredContent;
+  expect(standard).toMatchObject({ workflowMode: 'standard', sourceAdmissionRequired: false, lineage: guided?.lineage, prepareSchema: guided?.prepareSchema });
+  expect(standard?.policy).toContain('LinkQ Coding Standard');
+  expect(standard?.policy).not.toContain('Pre-code Implementation Contract:');
+  expect((await context()).structuredContent).toMatchObject({ workflowMode: 'standard', lineage: guided?.lineage });
+  expect(await setLinkqEngineeringRootWorkflow(namHung)).toMatchObject({ mode: 'standard' });
+  expect(await resolveProjectEngineeringWorkflow(null, namHung)).toBe('standard');
+  expect(await resolveProjectEngineeringWorkflow(null, other)).toBe('guided');
+  expect(await resolveProjectEngineeringWorkflow(null, path.join(namHung, 'Modules'))).toBe('standard');
+  await expect(setLinkqEngineeringRootWorkflow(unapproved, 'standard')).rejects.toThrow('approved local LinkQ source root');
+  await expect(setLinkqEngineeringRootWorkflow(path.join(approved, 'first'), 'standard')).rejects.toThrow('approved local LinkQ source root');
+  await setLinkqEngineeringRootWorkflow(legacy, 'guided');
+  expect(await resolveProjectEngineeringWorkflow(bound.id)).toBe('guided');
+  resetDurableForTests(); initDurableStore(directory);
+  expect(await resolveProjectEngineeringWorkflow(null, namHung)).toBe('standard');
+  expect(await resolveProjectEngineeringWorkflow(bound.id)).toBe('guided');
+  expect(await listProjects()).toHaveLength(1);
+  await saveConfig({ ...defaultConfig(), roots: [] });
+  expect(await resolveProjectEngineeringWorkflow(null, namHung)).toBe('guided');
+  expect((await listLinkqEngineeringRoots()).roots).toContainEqual(expect.objectContaining({ path: namHung, available: false }));
+});
+
+it('applies Standard SQL patches without a task across conversations while enforcing Guided and write scope', async () => {
+  const mapping = path.join(approved, 'Source-Control-Mapping');
+  const customer = path.join(mapping, 'Customer');
+  const guided = path.join(customer, 'Guided');
+  const sibling = path.join(mapping, 'OtherCustomer');
+  for (const root of [customer, guided, sibling]) {
+    await fs.mkdir(root, { recursive: true });
+    await fs.writeFile(path.join(root, 'LinkQ.sln'), '');
+    await fs.writeFile(path.join(root, 'Lookup.sql'), 'SELECT 1;\n');
+  }
+  await setLinkqEngineeringRootWorkflow(customer, 'standard');
+  await setLinkqEngineeringRootWorkflow(guided, 'guided');
+
+  const { createRegistrar } = await import('../src/main/mcp/kernel.js');
+  const { registerCoreTools } = await import('../src/main/mcp/tools-core.js');
+  const { emptyEvidence, runInCallContext } = await import('../src/main/mcp/call-context.js');
+  const { DEFAULT_CAPABILITIES } = await import('../src/shared/types.js');
+  type ToolResult = import('../src/main/mcp/kernel.js').ToolResult;
+  const registrar = createRegistrar(null, {
+    roots: [{ name: 'work', path: approved }],
+    caps: { ...DEFAULT_CAPABILITIES, read: true, edit: true, move: true },
+    readOnly: false, sessionTools: false, agentTools: false
+  }, 'core');
+  let applyPatch!: (args: { patch: string; writeScope?: string[] }) => Promise<ToolResult>;
+  registrar.register = ((name, _config, handler) => {
+    if (name === 'apply_patch') applyPatch = handler as typeof applyPatch;
+  }) as typeof registrar.register;
+  registerCoreTools(registrar);
+  const run = (chat: string | null, body: string, writeScope?: string[]) => runInCallContext({
+    startedAt: Date.now(), transportKey: null, agent: null, allowUnattributed: !chat,
+    caller: { transportKey: null, requestId: null, conversationId: chat },
+    outcome: null, evidence: emptyEvidence()
+  } as import('../src/main/mcp/call-context.js').CallContext, () => applyPatch({
+    patch: '*** Begin Patch\n' + body + '*** End Patch', writeScope
+  }));
+  const standardFile = '/work/Source-Control-Mapping/Customer/Lookup.sql';
+  const guidedFile = '/work/Source-Control-Mapping/Customer/Guided/Lookup.sql';
+  const siblingFile = '/work/Source-Control-Mapping/OtherCustomer/Lookup.sql';
+  const edit = (file: string, before: number, after: number) => `*** Update File: ${file}\n@@\n-SELECT ${before};\n+SELECT ${after};\n`;
+
+  expect(JSON.stringify(await run(null, edit(standardFile, 1, 2), [guided]))).toContain('CHANGE_SCOPE_VIOLATION');
+  expect(JSON.stringify(await run(null, edit(standardFile, 1, 2) + edit(siblingFile, 1, 2)))).toContain('LINKQ_PATCH_CONTRACT_REQUIRED');
+  expect(JSON.stringify(await run(null, edit(guidedFile, 1, 2)))).toContain('LINKQ_PATCH_CONTRACT_REQUIRED');
+  const move = `*** Update File: ${standardFile}\n*** Move to: ${guidedFile.replace('Lookup.sql', 'Moved.sql')}\n@@\n SELECT 1;\n`;
+  expect(JSON.stringify(await run(null, move))).toContain('LINKQ_PATCH_CONTRACT_REQUIRED');
+  expect(await fs.readFile(path.join(customer, 'Lookup.sql'), 'utf8')).toBe('SELECT 1;\n');
+
+  expect((await run(null, edit(standardFile, 1, 2), [customer])).isError).not.toBe(true);
+  expect((await run(randomUUID(), edit(standardFile, 2, 3))).isError).not.toBe(true);
+  expect((await run(randomUUID(), edit(standardFile, 3, 4))).isError).not.toBe(true);
+  await setLinkqEngineeringRootWorkflow(customer, 'guided');
+  expect(JSON.stringify(await run(null, edit(standardFile, 4, 5)))).toContain('LINKQ_PATCH_CONTRACT_REQUIRED');
+  expect(await fs.readFile(path.join(customer, 'Lookup.sql'), 'utf8')).toBe('SELECT 4;\n');
 });
 
 it('persists only predefined presentation colors without changing project workspace authority', async () => {
@@ -514,7 +654,10 @@ it('names the new folder once in the person\'s next message after a move into a 
   expect(noted).toContain('Selected project directory: /work/second');
   // The person's words stay exactly theirs after the app's frame.
   expect(userPromptText(noted)).toBe('Next step');
-  expect(await prepareSkillFollowup('Next step', 'Next step', undefined, { sessionId: chat.id }, false)).toBe('Next step');
+  const next = await prepareSkillFollowup('Next step', 'Next step', undefined, { sessionId: chat.id }, false);
+  expect(userPromptText(next)).toBe('Next step');
+  expect(next).not.toContain('Selected project directory:');
+  expect(next).toContain('Project engineering workflow mode: guided');
   await clearProjectNote(chat.id);
   expect((await getSession(chat.id))?.projectNotePending).toBeUndefined();
   // Moved in again, then out while that note is pending: out has no folder to name.

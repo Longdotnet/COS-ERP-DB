@@ -102,7 +102,9 @@ it('keeps recorded DIL surfaces on CoS tokens across themes and high-contrast pa
 
 it('finds settings on every settings page by name, description and section, never a row its page hides', () => {
   const entries = collectSettings(document);
-  expect(new Set(entries.map(entry => entry.tab))).toEqual(new Set(['home', 'setup', 'general', 'appearance', 'agents-goal', 'agents-models', 'agents-workers', 'agents-tools', 'agents-browser', 'usage']));
+  expect(new Set(entries.map(entry => entry.tab))).toEqual(new Set(['home', 'setup', 'general', 'appearance', 'agents-goal', 'agents-models', 'agents-workers', 'agents-tools', 'agents-browser', 'linkq-engineering', 'usage']));
+  const [workflow] = searchSettings(entries, 'ordinary source edits', 'en');
+  expect([workflow?.title, workflow?.tab]).toEqual(['LinkQ source roots', 'linkq-engineering']);
   const [finish] = searchSettings(entries, '  SESSION FINISH  ', 'en');
   expect([finish!.title, finish!.page, finish!.section, finish!.tab]).toEqual(['Session finish', 'Goal & Loop', 'Keep the turn open', 'agents-goal']);
   expect(finish!.target.contains(document.getElementById('finishTool'))).toBe(true);
@@ -850,6 +852,14 @@ describe('the window as a whole', () => {
     expect(css).not.toMatch(/overflow:\s*(auto|scroll)\s+/);
     // The one scrolling surface in the app is vertical only.
     expect(rule('.scroll')).toContain('overflow: hidden auto');
+  });
+
+  it('lets a long Compact & Resume status wrap inside its row (#2334)', () => {
+    // The header's connection `.state` is `flex: none; white-space: nowrap`. Without these two overrides a long reason
+    // (a note's sentence in a longer language) ran on one line past the timeline's edge.
+    const declarations = rule('.compaction > summary .state');
+    expect(declarations).toContain('white-space: normal');
+    expect(declarations).toContain('flex: 0 1 auto');
   });
 
   it('keeps setup and settings vertically reachable when the window is short', () => {

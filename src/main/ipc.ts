@@ -93,7 +93,7 @@ import { CUSTOM_CONTINUE_MAX_CHARS } from '../shared/recovery.js';
 import { applySettings, connect, disconnect, getStatus, onStatusChange, rememberRunningSurfaceTokens } from './connection.js';
 import { effectiveCapabilities, getConfig, updateConfig, MAX_MCP_INSTRUCTIONS_CHARS, browserBridgePortSchema, settingsRecovered } from './config.js';
 import { UI_LANGUAGES } from '../shared/ui-language.js';
-import { CHATGPT_PROJECT_ID, PROJECT_COLORS } from '../shared/projects.js';
+import { CHATGPT_PROJECT_ID, ENGINEERING_WORKFLOW_MODES, PROJECT_COLORS } from '../shared/projects.js';
 import { chatgptProjectChoices } from './chatgpt-project-catalog.js';
 import { bridgePortSelection } from './bridge-ports.js';
 import { clearAllGoalSwitches, draftTaskPlan, listGoalModels, MODEL_PAGE_SIZE, retireGoalDrafts, goalBackendFor, goalSwitchFor, setGoalSwitchNow, setGoalReplyActiveNow, setGoalObjectiveNow } from './goal.js';
@@ -113,8 +113,9 @@ import type { WorkerWorktreeCleanupOffer } from '../shared/session.js';
 import { unifiedExecManager } from './codex/manager.js';
 import { inFlightToolCalls } from './mcp/call-context.js';
 import { RESERVED_ROOT_NAMES, uniqueRootName, validateNewRoot, SandboxError, resolvePath } from './sandbox.js';
-import { addProject, addRemoteProject, createChatgptProjectFor, linkChatgptProject, unlinkChatgptProject, expireArmedProjectCreates, getSessionProject, listProjects, localProjectPath, moveChatWithGroup, onProjectLinkChange, projectWorkspace, relatedFolderViews, removeProject, retryProjectCreate, setProjectColor, setProjectSecretsShieldOff, setRelatedFolders } from './projects.js';
+import { addProject, addRemoteProject, createChatgptProjectFor, linkChatgptProject, unlinkChatgptProject, expireArmedProjectCreates, getSessionProject, listProjects, listProjectEngineeringWorkflows, localProjectPath, moveChatWithGroup, onProjectLinkChange, projectWorkspace, relatedFolderViews, removeProject, retryProjectCreate, setProjectColor, setProjectEngineeringWorkflow, setProjectSecretsShieldOff, setRelatedFolders } from './projects.js';
 import { createProjectEntry, listProjectDirectory, previewProjectFile, projectFileTarget, renameProjectEntry, revalidateProjectFileTarget, saveProjectTextFile, serverFileSnapshot } from './project-files.js';
+import { listLinkqEngineeringRoots, setLinkqEngineeringRootWorkflow } from './projects.js';
 import { ProjectFileWatchSet } from './project-file-watcher.js';
 import { ProjectGitWatchSet, readProjectGitDiff, readProjectGitSnapshot } from './project-git.js';
 import { registerDatabaseIpc } from './database/ipc.js';
@@ -1280,6 +1281,38 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   });
 
   handle('projects:list', () => listProjects());
+  handle('projects:engineering-workflows', payload => {
+    z.object({}).strict().parse(payload ?? {});
+    return listProjectEngineeringWorkflows();
+  });
+  handle('projects:engineering-workflow-set', async payload => {
+    const { id, mode } = z.object({ id: z.string().uuid(), mode: z.enum(ENGINEERING_WORKFLOW_MODES) }).strict().parse(payload);
+    const view = await setProjectEngineeringWorkflow(id, mode);
+    push('session:changed');
+    return view;
+  });
+  handle('engineering-roots:list', payload => {
+    z.object({}).strict().parse(payload ?? {});
+    return listLinkqEngineeringRoots();
+  });
+  handle('engineering-roots:set', async payload => {
+    const { path, mode } = z.object({ path: z.string().min(1).max(32768), mode: z.enum(ENGINEERING_WORKFLOW_MODES) }).strict().parse(payload);
+    const view = await setLinkqEngineeringRootWorkflow(path, mode);
+    push('session:changed');
+    return view;
+  });
+  handle('engineering-roots:choose', async payload => {
+    z.object({}).strict().parse(payload ?? {});
+    const window = getWindow();
+    if (!window) throw new Error('No window');
+    const result = await dialog.showOpenDialog(window, {
+      ...dialogLabel('Select an approved local LinkQ source root'), properties: ['openDirectory']
+    });
+    if (result.canceled || !result.filePaths[0]) return null;
+    const view = await setLinkqEngineeringRootWorkflow(result.filePaths[0]);
+    push('session:changed');
+    return view;
+  });
   handle('ui:language', async payload => {
     // The renderer owns the choice; the main process keeps it for the browser extension.
     const language = z.enum(UI_LANGUAGES).parse(payload);

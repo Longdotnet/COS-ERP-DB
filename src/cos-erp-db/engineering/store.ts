@@ -2,8 +2,10 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
 import type { EngineeringProjectLineage, EngineeringScopeSnapshot } from './contracts.js';
-import { implementationContractSchema } from './implementation-contract.js';
+import { implementationContractSchema, patchJournalSchema } from './implementation-contract.js';
 import { checklistReviewSchema } from './linkq-checklist.js';
+import { adaptivePhasePlanSchema } from './adaptive-phase-schema.js';
+import { semanticReceiptSchema } from './semantic-review-schema.js';
 
 const STORE_VERSION = 1 as const;
 const MAX_TASKS = 5_000;
@@ -185,6 +187,20 @@ const taskSchema = z.object({
   updatedAt: z.string().datetime()
 }).strict();
 
+// Publish the editable review fields from the same schemas that validate stored tasks.
+// This is the pre-code review subset of task_put, not a replacement for that action.
+export const engineeringTaskReviewInputSchema = taskSchema.pick({
+  key: true, goal: true, requirements: true, decisions: true, conventionKeys: true, openQuestions: true, analogueAssessments: true,
+  requirementComparisons: true, solutionFindings: true,
+  solutionReviewStatus: true, solutionReviewSummary: true,
+  deliberationStatus: true, deliberationQuestion: true, deliberationTriggers: true,
+  deliberationSummary: true, deliberationAuthority: true, solutionOptions: true,
+  selectedOptionKey: true, deliberationDecisionNote: true
+}).partial().extend({
+  key: taskSchema.shape.key,
+  expectedRevision: z.number().int().positive()
+}).strict();
+
 const conventionSchema = z.object({
   id: z.string().regex(/^[a-f0-9]{64}$/),
   lineageKey: z.string().regex(/^[a-f0-9]{64}$/),
@@ -271,7 +287,10 @@ const snapshotSchema = z.object({
   conventions: z.array(conventionSchema).max(MAX_CONVENTIONS),
   conventionRevisions: z.array(conventionSchema).max(MAX_CONVENTION_REVISIONS),
   verifications: z.array(verificationSchema).max(MAX_VERIFICATIONS).default([]),
-  linkqChecklistReviews: z.array(checklistReviewSchema).max(MAX_TASKS).default([])
+  linkqChecklistReviews: z.array(checklistReviewSchema).max(MAX_TASKS).default([]),
+  semanticReceipts: z.array(semanticReceiptSchema).max(256).optional(),
+  patchJournals:z.array(patchJournalSchema).max(128).optional(),
+  adaptivePhasePlans: z.array(adaptivePhasePlanSchema).max(100).default([])
 }).strict();
 
 function assertInitialized(): string {

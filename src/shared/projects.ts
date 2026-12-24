@@ -1,5 +1,27 @@
 export const PROJECT_COLORS = ['blue', 'green', 'amber', 'purple', 'rose', 'teal'] as const;
 export type ProjectColor = typeof PROJECT_COLORS[number];
+export const ENGINEERING_WORKFLOW_MODES = ['guided', 'standard'] as const;
+export type EngineeringWorkflowMode = typeof ENGINEERING_WORKFLOW_MODES[number];
+
+export interface ProjectEngineeringWorkflowView {
+  id: string;
+  name: string;
+  mode: EngineeringWorkflowMode;
+  mappedSourceAdmission: boolean;
+  available: boolean;
+}
+
+/** Local Settings projection only. A source root is not a sidebar project or a permission grant. */
+export interface LinkqEngineeringRootView {
+  path: string;
+  name: string;
+  mode: EngineeringWorkflowMode;
+  available: boolean;
+}
+export interface LinkqEngineeringRootsView {
+  roots: LinkqEngineeringRootView[];
+  scanLimited: boolean;
+}
 
 /** Explicit local folder selection. The project grants no filesystem permission. */
 export interface LocalProject {
@@ -15,6 +37,8 @@ export interface LocalProject {
   ungrouped?: boolean;
   /** The secrets shield is off for this project's chats (on everywhere else, unless off in Settings). */
   secretsShieldOff?: boolean;
+  /** LinkQ workflow mode. Missing means Guided. Filesystem permissions are independent. */
+  engineeringWorkflowMode?: EngineeringWorkflowMode;
   /**
    * The native ChatGPT Project this CoS project's new chats open in. Only projects created after
    * this existed have one; it grants no filesystem permission.

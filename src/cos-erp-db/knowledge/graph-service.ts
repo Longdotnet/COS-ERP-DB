@@ -28,6 +28,14 @@ interface GraphSnapshot {
   adjacency: Map<string, ImplementationGraphEdge[]>;
   truncated: boolean;
   limitations: string[];
+  searchMaterial?: GraphSearchMaterial[];
+}
+
+interface GraphSearchMaterial {
+  node: ImplementationGraphNode;
+  text: string;
+  label: string;
+  key: string;
 }
 
 interface SourceFileInfo {
@@ -331,18 +339,22 @@ async function buildGraph(scope: string): Promise<GraphSnapshot> {
 
   for (const file of sourceFiles.values()) {
     const combined = file.chunks.map(chunk => chunk.content).join('\n');
-    const identifiers = sourceIdentifiers(combined);
-    for (const [name, objectNodeIds] of dbObjectNames) {
-      if (name.length < 4 || !identifiers.has(name)) continue;
-      for (const objectNodeId of objectNodeIds) {
-        file.referencedObjectIds.add(objectNodeId);
-        const kind = dbObjectKinds.get(objectNodeId);
-        addEdge(
-          file.nodeId,
-          objectNodeId,
-          kind === 'procedure' || kind === 'function' ? 'calls' : 'references',
-          'high'
-        );
+    // No database object can match in a source-only generation. Skip only the
+    // work that could produce DB edges; form, method and control nodes still run.
+    if (dbObjectNames.size) {
+      const identifiers = sourceIdentifiers(combined);
+      for (const [name, objectNodeIds] of dbObjectNames) {
+        if (name.length < 4 || !identifiers.has(name)) continue;
+        for (const objectNodeId of objectNodeIds) {
+          file.referencedObjectIds.add(objectNodeId);
+          const kind = dbObjectKinds.get(objectNodeId);
+          addEdge(
+            file.nodeId,
+            objectNodeId,
+            kind === 'procedure' || kind === 'function' ? 'calls' : 'references',
+            'high'
+          );
+        }
       }
     }
 
@@ -377,7 +389,7 @@ async function buildGraph(scope: string): Promise<GraphSnapshot> {
       methodNodes.set(method, methodNodeId);
     }
 
-    for (const chunk of file.chunks) {
+    for (const chunk of dbObjectNames.size ? file.chunks : []) {
       const chunkMethods = sourceMethods(chunk.content);
       if (!chunkMethods.length) continue;
       const chunkIdentifiers = sourceIdentifiers(chunk.content);
@@ -461,16 +473,12 @@ function nodeSearchText(node: ImplementationGraphNode): string {
   ].join(' '));
 }
 
-function nodeScore(node: ImplementationGraphNode, query: string): number {
-  const phrase = normalized(query);
-  const text = nodeSearchText(node);
-  const label = normalized(node.label);
-  const key = normalized(node.recordKey ?? '');
+function nodeScore(material: GraphSearchMaterial, phrase: string, tokens: readonly string[]): number {
+  const { text, label, key } = material;
   let score = 0;
   if (key && key.includes(phrase)) score += 40;
   if (label.includes(phrase)) score += 30;
   if (text.includes(phrase)) score += 15;
-  const tokens = [...new Set(phrase.match(/[\p{L}\p{N}_.$-]+/gu) ?? [])].filter(token => token.length >= 2).slice(0, 24);
   for (const token of tokens) {
     if (key.includes(token)) score += 8;
     if (label.includes(token)) score += 6;
@@ -498,8 +506,15 @@ export async function searchImplementationGraph(
     throw new Error('Graph search limit must be between 1 and ' + MAX_SEARCH_LIMIT + '.');
   }
   const graph = await buildGraph(scope);
-  const matches = [...graph.nodes.values()]
-    .map(node => ({ node, score: nodeScore(node, query) }))
+  const phrase = normalized(query);
+  const tokens = [...new Set(phrase.match(/[\p{L}\p{N}_.$-]+/gu) ?? [])].filter(token => token.length >= 2).slice(0, 24);
+  // This material is private to the same immutable graph generation. A new
+  // generation creates a new snapshot, so stale evidence is never reused.
+  const materials = graph.searchMaterial ??= [...graph.nodes.values()].map(node => ({
+    node, text: nodeSearchText(node), label: normalized(node.label), key: normalized(node.recordKey ?? '')
+  }));
+  const matches = materials
+    .map(material => ({ node: material.node, score: nodeScore(material, phrase, tokens) }))
     .filter(item => item.score > 0)
     .sort((left, right) => right.score - left.score || left.node.label.localeCompare(right.node.label));
   const hits = matches.slice(0, limit).map(({ node, score }) => ({ node, score, ...neighborBundle(graph, node) }));

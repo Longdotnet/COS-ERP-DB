@@ -78,6 +78,11 @@
 [data-panel='home'].is-active { display: block; }
 .settings-page-content { width: 100%; max-width: 940px; margin-inline: auto; min-width: 0; container: settings-content / inline-size; }
 .settings-surface { min-width: 0; border: 1px solid var(--line); border-radius: var(--r-lg); background: var(--card); overflow: hidden; }
+[data-panel="linkq-engineering"] .linkq-root-path { overflow-wrap: anywhere; white-space: normal; font-style: normal; }
+[data-panel="linkq-engineering"] .setting select { flex: 0 0 auto; width: 154px; }
+[data-panel="linkq-engineering"] .linkq-root-search { min-height: 0; border-bottom: 1px solid var(--line); }
+[data-panel="linkq-engineering"] .linkq-root-search input { width: 100%; min-width: 0; }
+[data-panel="linkq-engineering"] .workspace-section-actions { flex-wrap: wrap; }
 .settings-page-head { display: grid; align-items: initial; gap: 0; min-height: 0; margin-bottom: 30px; padding: 0; border: 0; }
 .settings-page-head h1 { margin: 0; font-size: calc(30px * var(--text-scale, 1)); font-weight: 650; letter-spacing: -.8px; line-height: 1.2; }
 .settings-page-head p { max-width: 68ch; margin: 9px 0 0; color: var(--soft); font-size: calc(14px * var(--text-scale, 1)); line-height: 1.6; }

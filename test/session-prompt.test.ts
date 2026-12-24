@@ -3,9 +3,12 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { defaultConfig, initConfigPath, saveConfig } from '../src/main/config.js';
 import { initDurableStore, resetDurableForTests } from '../src/main/durable.js';
-import { addProject, assignSessionProject } from '../src/main/projects.js';
+import { addProject, assignSessionProject, setProjectEngineeringWorkflow } from '../src/main/projects.js';
 import { createSession, initSessionStore, moveSessionProject, rebindSession, resetSessionStoreForTests } from '../src/main/session/store.js';
-import { fitSessionPrompt, prepareSessionPrompt, prepareSkillFollowup } from '../src/main/session/prompt.js';
+import { fitSessionPrompt, prepareSessionPrompt, prepareSkillFollowup, prepareWorkerPolicyFollowup } from '../src/main/session/prompt.js';
+import { prepareHandoff, resumeBootstrapMatches, resumeBootstrapText } from '../src/main/session/handoff.js';
+import { emptyEvidence, runInCallContext, type CallContext } from '../src/main/mcp/call-context.js';
+import { rememberExplicitEngineeringTarget, resolveEngineeringLineage } from '../src/cos-erp-db/engineering/lineage.js';
 import { MAX_CHATGPT_MESSAGE_CHARS, prependUserPrompt, userPromptText } from '../src/shared/user-prompt.js';
 import { makeTempDir, removeTempDir } from './helpers.js';
 
@@ -169,13 +172,97 @@ it('applies mandatory LinkQ policy without skill selection only to mapped LinkQ 
   const session = await createSession({ title: 'LinkQ', conversationId: 'mapped-task' });
   await assignSessionProject(session.id, project.id);
   const opening = await prepareSessionPrompt('Add a field', { sessionId: session.id });
-  expect(opening).toContain('LinkQ ERP engineering policy v1');
+  expect(opening).toContain('LinkQ ERP engineering policy v2');
+  expect(opening).toContain('Multi-agent TLGP');
   expect(opening).toContain('Exclude Hidden/VeryHidden content');
   expect(userPromptText(opening)).toBe('Add a field');
-  expect(await prepareSkillFollowup('Continue', 'Continue', undefined, { sessionId: session.id })).toContain('LinkQ ERP engineering policy v1');
+  const continuation = await prepareSkillFollowup('Continue', 'Continue', undefined, { sessionId: session.id });
+  expect(continuation).toContain('LinkQ ERP engineering policy v2.1 — continuation');
+  expect(continuation).toContain('use engineering context and its live schema');
+  expect(continuation).toContain('Q01–Q30 remain mandatory');
+  expect(continuation).not.toContain('Multi-agent TLGP:');
+  expect(continuation.length).toBeLessThan(2000);
+  expect(userPromptText(continuation)).toBe('Continue');
+  await setProjectEngineeringWorkflow(project.id, 'standard');
+  for (const prompt of [
+    await prepareSessionPrompt('Continue', { sessionId: session.id }),
+    await prepareSkillFollowup('Continue', 'Continue', undefined, { sessionId: session.id }),
+    await prepareWorkerPolicyFollowup('Continue', { sessionId: session.id })
+  ]) {
+    expect(prompt).toContain('LinkQ Coding Standard — Standard mode');
+    expect(prompt).not.toContain('Pre-code Implementation Contract:');
+    expect(prompt).not.toContain('Each worker must obtain its own contract_check(before)');
+    expect(userPromptText(prompt)).toBe('Continue');
+  }
+  const handoff = await prepareHandoff({
+    sessionId: session.id,
+    text: 'LinkQ SQL lookup hotfix. Old brief says recover taskKey before patching. '.repeat(4)
+  });
+  expect(handoff.text).toContain('The selected LinkQ project used Standard');
+  expect(handoff.text).toContain('No Engineering task recovery is required.');
+  expect(resumeBootstrapMatches(resumeBootstrapText(handoff.text), handoff.text)).toBe(true);
   await moveSessionProject(session.id, other.id);
-  expect(await prepareSkillFollowup('Continue', 'Continue', undefined, { sessionId: session.id }, true)).not.toContain('LinkQ ERP engineering policy v1');
-  expect(await prepareSessionPrompt('Side project', { projectId: similar.id })).not.toContain('LinkQ ERP engineering policy v1');
+  expect(await prepareSkillFollowup('Continue', 'Continue', undefined, { sessionId: session.id }, true)).not.toContain('LinkQ ERP engineering policy v2');
+  expect(await prepareSessionPrompt('Side project', { projectId: similar.id })).not.toContain('LinkQ ERP engineering policy v2');
+  const unfiled = await createSession({ title: 'Unfiled LinkQ' });
+  const explicit = 'áp dụng linkq agent: port two buttons from LamHa to src-net8.0';
+  const unbound = await prepareSessionPrompt(explicit, { sessionId: unfiled.id });
+  expect(unbound).toContain('Use the returned workflow mode and policy');
+  expect(unbound).not.toContain('User-facing Markdown handoff');
+  expect(unbound).toContain('no selected mapped project was verified');
+  expect(userPromptText(unbound)).toBe(explicit);
+  expect(await prepareSkillFollowup(explicit, explicit, undefined, { sessionId: unfiled.id })).toContain('Use the returned workflow mode and policy');
+  expect(await prepareSessionPrompt('Ordinary chat', { sessionId: unfiled.id })).not.toContain('LinkQ ERP engineering policy v2.1');
+  await fs.rename(side, side + '-moved');
+  const moved = await prepareHandoff({
+    sessionId: session.id,
+    text: 'The earlier brief says to run contract_check before editing. '.repeat(4)
+  });
+  expect(moved.text).toContain('verify the actual owning project and current workflow');
+});
+
+it('refreshes LinkQ worker policy for new and reused workers without leaking another owner or stale bound target', async () => {
+  const mapped = path.join(directory, 'Source-Control-Mapping', 'LinkQ8');
+  const module = path.join(mapped, 'LinkQ.Modules.Test');
+  await fs.mkdir(module, { recursive: true });
+  await fs.writeFile(path.join(module, 'LinkQ.Modules.Test.csproj'), '<Project><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>');
+  const root = '/work/Source-Control-Mapping/LinkQ8';
+  const prime = await createSession({ title: 'Unbound prime', conversationId: 'worker-policy-prime' });
+  const owner = { conversationId: 'worker-policy-prime', setupProfileId: 'profile-a' };
+  await runInCallContext({
+    startedAt: Date.now(), transportKey: null, agent: null,
+    caller: { transportKey: null, requestId: null, ...owner },
+    outcome: null, evidence: emptyEvidence()
+  } as CallContext, async () => {
+    expect(rememberExplicitEngineeringTarget(await resolveEngineeringLineage({ projectRoot: root }))).toBe(true);
+  });
+  const scope = { sessionId: prime.id, subAgent: true, workerOwner: owner };
+  for (const prompt of [await prepareSessionPrompt('Inspect the form', scope), await prepareWorkerPolicyFollowup('Inspect the form', scope)]) {
+    expect(prompt).toContain('LinkQ worker policy refresh');
+    expect(prompt).toContain('Verified project/worktree hint: ' + root);
+    expect(prompt).toContain('User-facing Markdown handoff');
+    expect(prompt).toContain('own contract_check(before)');
+    expect(userPromptText(prompt)).toBe('Inspect the form');
+  }
+  for (const workerOwner of [{ ...owner, setupProfileId: 'profile-b' }, { ...owner, conversationId: 'other-prime' }]) {
+    const prompt = await prepareWorkerPolicyFollowup('Continue', { ...scope, workerOwner });
+    expect(userPromptText(prompt)).toBe('Continue');
+    expect(prompt).not.toContain('LinkQ worker policy refresh');
+  }
+  const old = await prepareWorkerPolicyFollowup('Continue', { sessionId: prime.id, previousWorkerTask: 'Use LinkQ ERP Agent on an approved target' });
+  expect(old).toContain('Resolve the exact writable target from the current assignment');
+  expect(old).not.toContain(root);
+  const side = path.join(directory, 'Draft');
+  await fs.mkdir(side);
+  await moveSessionProject(prime.id, (await addProject(side)).id);
+  const sideWake = await prepareWorkerPolicyFollowup('Continue', { ...scope, previousWorkerTask: 'LinkQ ERP Agent' });
+  expect(userPromptText(sideWake)).toBe('Continue');
+  expect(sideWake).not.toContain('LinkQ worker policy refresh');
+  await moveSessionProject(prime.id, (await addProject(mapped)).id);
+  const wake = await prepareWorkerPolicyFollowup('Continue', { ...scope, workingDirectory: '/work/allocated-checkout' });
+  expect(wake).toContain('Verified project/worktree hint: /work/allocated-checkout');
+  expect(wake).not.toContain('Verified project/worktree hint: ' + root);
+  expect(userPromptText(wake)).toBe('Continue');
 });
 
 it('uses the allocated worker checkout as the only working directory while retaining source project AGENTS.md', async () => {

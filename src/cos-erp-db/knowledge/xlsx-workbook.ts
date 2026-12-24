@@ -161,6 +161,8 @@ export interface WorkbookSheet {
   name: string;
   text: string;
   meaningfulCells: number;
+  /** Original nonblank cells, independent of the human-readable text rendering. */
+  cells: Array<{ ref: string; value: string; formula?: string }>;
   visuals: WorkbookVisual[];
   limitations: string[];
 }
@@ -279,7 +281,7 @@ function visualManifest(pkg: WorkbookPackage, sheet: WorkbookSheetInfo, part: st
 
 function inspectSheet(pkg: WorkbookPackage, sheet: WorkbookSheetInfo, shared: readonly string[], style: ReturnType<typeof formats>): WorkbookSheet {
   const limitations: string[] = [], lines: string[] = [], visuals: WorkbookVisual[] = [];
-  const result: WorkbookSheet = { id: sheet.id, name: sheet.name, text: '', meaningfulCells: 0, visuals, limitations };
+  const result: WorkbookSheet = { id: sheet.id, name: sheet.name, text: '', meaningfulCells: 0, cells: [], visuals, limitations };
   if (sheet.kind !== 'worksheet' || !sheet.part) {
     result.limitations.push('Visible non-worksheet tab or external sheet cannot be interpreted; inspect its rendering.');
     result.text = 'Visible sheet: ' + sheet.name + '\n' + limitations.join('\n');
@@ -358,6 +360,7 @@ function inspectSheet(pkg: WorkbookPackage, sheet: WorkbookSheetInfo, shared: re
       }
       if (!value.trim() && !c.hasFormula) return;
       if (++result.meaningfulCells > MAX_CELLS) fail('Meaningful cell limit exceeded.');
+      result.cells.push({ ref: c.ref, value, ...(c.hasFormula ? { formula: c.formula } : {}) });
       const format = style[Number(c.style)];
       const formatText = format && format.id !== '0' ? ' [number-format ' + format.id + (format.format ? ': ' + format.format : '') + ']' : '';
       add(c.ref + '=' + (c.hasFormula ? '[formula: ' + c.formula + (c.formulaAttributes ? ' (' + c.formulaAttributes + ')' : '') + '; cached: ' + (value || '(none)') + ']' : value) + formatText);
@@ -416,6 +419,9 @@ export async function readWorkbookFile(realPath: string): Promise<Buffer> {
 }
 
 export function workbookInventory(buffer: Buffer): WorkbookInventory {
+  if (buffer.length <= MAX_WORKBOOK_BYTES && lastWorkbookInspection?.inventory.sourceHash === hash(buffer)) {
+    return structuredClone(lastWorkbookInspection.inventory);
+  }
   return openWorkbook(buffer).inventory;
 }
 /** Reject active or externally linked packages before optional native Office rendering.
@@ -458,6 +464,63 @@ export function extractVisibleWorkbook(buffer: Buffer, sheetName?: string | read
     sheets.push(result);
   }
   return { inventory: pkg.inventory, sheets };
+}
+
+// One bounded, in-memory snapshot of a *successful full visible extraction*.
+// No source bytes, hidden sheet text or picture bytes are retained. Each caller
+// must still resolve permissions and read/hash the current workbook. A full
+// successful extraction is important: it proves the aggregate parser budgets,
+// whereas combining independently cached partial extracts would not.
+const MAX_INSPECTION_CACHE_BYTES = 8 * 1024 * 1024;
+let lastWorkbookInspection: ReturnType<typeof extractVisibleWorkbook> | undefined;
+
+export function inspectVisibleWorkbookCached(buffer: Buffer, sheetName?: string | readonly string[]): ReturnType<typeof extractVisibleWorkbook> {
+  if (buffer.length > MAX_WORKBOOK_BYTES) fail('Workbook exceeds the input byte limit.');
+  const sourceHash = hash(buffer);
+  if (lastWorkbookInspection?.inventory.sourceHash === sourceHash) {
+    const cached = lastWorkbookInspection;
+    const requested = typeof sheetName === 'string' ? [sheetName] : sheetName;
+    // Repeated selections consume expanded-package budget in the original parser.
+    if (requested && new Set(requested).size !== requested.length) return extractVisibleWorkbook(buffer, sheetName);
+    const sheets = requested === undefined ? cached.sheets : requested.map(name => {
+      const matches = cached.sheets.filter(s => s.name === name);
+      if (matches.length !== 1) fail('Requested sheet is not a unique visible worksheet.');
+      return matches[0]!;
+    });
+    // Preserve the per-request text budget even for repeated requested names.
+    if (sheets.reduce((n, s) => n + s.text.length, 0) > MAX_WORKBOOK_TEXT) fail('Meaningful workbook text exceeds the inspection budget.');
+    return structuredClone({ inventory: cached.inventory, sheets });
+  }
+  lastWorkbookInspection = undefined;
+  const result = extractVisibleWorkbook(buffer, sheetName);
+  if (sheetName === undefined && Buffer.byteLength(JSON.stringify(result), 'utf8') <= MAX_INSPECTION_CACHE_BYTES) {
+    lastWorkbookInspection = structuredClone(result);
+  }
+  return result;
+}
+
+type WorkbookSummary = {
+  inventory: WorkbookInventory;
+  sheets: Array<{ name: string; meaningfulCells: number; visualCount: number; limitations: string[] }>;
+};
+// prepare only consumes this bounded summary. Keep one content-addressed entry,
+// not raw workbook bytes, images or cell text. Callers still read an authorized
+// file and hash its current bytes on every call; this is not a review receipt.
+let lastWorkbookSummary: WorkbookSummary | undefined;
+export function summarizeVisibleWorkbook(buffer: Buffer): WorkbookSummary {
+  if (buffer.length > MAX_WORKBOOK_BYTES) fail('Workbook exceeds the input byte limit.');
+  const sourceHash = hash(buffer);
+  if (lastWorkbookSummary?.inventory.sourceHash === sourceHash) return structuredClone(lastWorkbookSummary);
+  const workbook = inspectVisibleWorkbookCached(buffer);
+  const summary: WorkbookSummary = {
+    inventory: workbook.inventory,
+    sheets: workbook.sheets.map(sheet => ({
+      name: sheet.name, meaningfulCells: sheet.meaningfulCells, visualCount: sheet.visuals.length,
+      limitations: sheet.limitations.slice(0, 5)
+    }))
+  };
+  lastWorkbookSummary = summary;
+  return structuredClone(summary);
 }
 
 export function readWorkbookPicture(buffer: Buffer, sheetName: string, visualId: string, expectedSourceHash: string): { inventory: WorkbookInventory; visual: WorkbookVisual; bytes: Buffer } {

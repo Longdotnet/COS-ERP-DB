@@ -1,5 +1,5 @@
 import type { Root } from '../../shared/types.js';
-import { indexKnowledge, verifyKnowledgeEvidence } from '../knowledge/service.js';
+import { indexKnowledge, createKnowledgeVerificationPass } from '../knowledge/service.js';
 import { readKnowledgeScope } from '../knowledge/store.js';
 import type {
   EngineeringEvidenceRef,
@@ -40,19 +40,20 @@ import { checklistStillCurrent, evaluateLinkqChecklist } from './linkq-checklist
 import type { executeDatabaseAction } from '../../main/database/service.js';
 
 const VERIFY_BATCH = 20;
+type VerificationPass = ReturnType<typeof createKnowledgeVerificationPass>;
 
 async function verifyRefs(
   lineage: EngineeringProjectLineage,
   refs: readonly EngineeringEvidenceRef[],
-  roots: readonly Root[]
+  pass: VerificationPass
 ): Promise<boolean> {
   if (!refs.length) return true;
   for (let offset = 0; offset < refs.length; offset += VERIFY_BATCH) {
     const batch = refs.slice(offset, offset + VERIFY_BATCH);
-    const verified = await verifyKnowledgeEvidence({
+    const verified = await pass.verify({
       scope: engineeringKnowledgeScope(lineage),
       evidence: batch.map(ref => ({ evidenceId: ref.evidenceId, contentHash: ref.contentHash }))
-    }, roots);
+    });
     if (!verified.allCurrent) return false;
   }
   return true;
@@ -62,7 +63,7 @@ async function verifyReviewRefs(
   lineage: EngineeringProjectLineage,
   task: EngineeringTask,
   refs: readonly EngineeringReviewEvidenceRef[],
-  roots: readonly Root[],
+  pass: VerificationPass,
   currentReferences: ReadonlySet<string>,
   historicalLocalEvidence: ReadonlySet<string> = new Set()
 ): Promise<boolean> {
@@ -87,10 +88,10 @@ async function verifyReviewRefs(
   for (const [scope, scopedRefs] of grouped) {
     for (let offset = 0; offset < scopedRefs.length; offset += VERIFY_BATCH) {
       const batch = scopedRefs.slice(offset, offset + VERIFY_BATCH);
-      const verified = await verifyKnowledgeEvidence({
+      const verified = await pass.verify({
         scope,
         evidence: batch.map(ref => ({ evidenceId: ref.evidenceId, contentHash: ref.contentHash }))
-      }, roots);
+      });
       if (!verified.allCurrent) return false;
     }
   }
@@ -106,8 +107,11 @@ export async function engineeringQualityGate(
 ): Promise<EngineeringQualityGateResult> {
   const task = (await getEngineeringTasks(lineage, [taskKey]))[0];
   if (!task) throw new Error(`ENGINEERING_TASK_NOT_FOUND: ${taskKey}`);
+  const verificationPass = createKnowledgeVerificationPass(roots);
   const blockers: string[] = [];
   const attention: string[] = [];
+  const codeReview: string[] = [];
+  let semanticReviewPaths:string[]=[];
   let evidenceFreshnessVerified = true;
   let referenceBindingsVerified = true;
   let solutionReviewVerified = true;
@@ -123,6 +127,8 @@ export async function engineeringQualityGate(
     else {
       const contractReview = await checkImplementationContract({ lineage, workspace }, task, roots, 'after', databaseQuery);
       blockers.push(...contractReview.blockers);
+      codeReview.push(...(contractReview.codeReview ?? []));
+      semanticReviewPaths=contractReview.semanticReviewPaths??[];
       contractReviewReady = contractReview.status === 'review_ready';
       if (contractReviewReady) {
         for (const ref of task.implementationContract?.preCodeEvidence ?? []) {
@@ -199,7 +205,7 @@ export async function engineeringQualityGate(
   const reportedPassed = passed.filter(validation => !(validation.evidence ?? []).some(ref => ref.relation === 'supports'));
   const evidenceBackedPassed = passed.filter(validation => (validation.evidence ?? []).some(ref => ref.relation === 'supports'));
   for (const validation of evidenceBackedPassed) {
-    if (!await verifyRefs(lineage, validation.evidence ?? [], roots)) {
+    if (!await verifyRefs(lineage, validation.evidence ?? [], verificationPass)) {
       evidenceFreshnessVerified = false;
       blockers.push(`Validation evidence is stale, missing or mismatched: ${validation.name}.`);
     }
@@ -258,14 +264,14 @@ export async function engineeringQualityGate(
   }
 
   if (task.evidence.length) {
-    if (!await verifyRefs(lineage, liveLocalRefs(task.evidence), roots)) {
+    if (!await verifyRefs(lineage, liveLocalRefs(task.evidence), verificationPass)) {
       evidenceFreshnessVerified = false;
       blockers.push('One or more task evidence references are stale, missing or mismatched.');
     }
   }
 
   if (task.prepared) {
-    if (task.analogueEvidence.length && !await verifyRefs(lineage, liveLocalRefs(task.analogueEvidence), roots)) {
+    if (task.analogueEvidence.length && !await verifyRefs(lineage, liveLocalRefs(task.analogueEvidence), verificationPass)) {
       evidenceFreshnessVerified = false;
       blockers.push('One or more prepared analogue evidence references are stale, missing or mismatched.');
     }
@@ -276,7 +282,7 @@ export async function engineeringQualityGate(
       lineage,
       task,
       task.referenceAnalogueEvidence,
-      roots,
+      verificationPass,
       currentReferenceRoots
     )) {
       evidenceFreshnessVerified = false;
@@ -378,7 +384,7 @@ export async function engineeringQualityGate(
           deliberationVerified = false;
           blockers.push(`Solution option ${option.key} must record at least one trade-off.`);
         }
-        if (!await verifyReviewRefs(lineage, task, option.evidence, roots, currentReferenceRoots, historicalLocalEvidence)) {
+        if (!await verifyReviewRefs(lineage, task, option.evidence, verificationPass, currentReferenceRoots, historicalLocalEvidence)) {
           evidenceFreshnessVerified = false;
           solutionReviewVerified = false;
           deliberationVerified = false;
@@ -457,7 +463,7 @@ export async function engineeringQualityGate(
       if (comparison.currentEvidence.some(ref => ref.origin !== 'current_project' || ref.referenceRootIdentity !== null)) {
         solutionReviewVerified = false;
         blockers.push(`Requirement comparison current evidence has invalid provenance: ${comparison.requirement}`);
-      } else if (!await verifyReviewRefs(lineage, task, comparison.currentEvidence, roots, currentReferenceRoots, historicalLocalEvidence)) {
+      } else if (!await verifyReviewRefs(lineage, task, comparison.currentEvidence, verificationPass, currentReferenceRoots, historicalLocalEvidence)) {
         evidenceFreshnessVerified = false;
         solutionReviewVerified = false;
         blockers.push(`Requirement comparison current evidence is stale or mismatched: ${comparison.requirement}`);
@@ -466,7 +472,7 @@ export async function engineeringQualityGate(
         referenceBindingsVerified = false;
         solutionReviewVerified = false;
         blockers.push(`Requirement comparison reference evidence has invalid provenance: ${comparison.requirement}`);
-      } else if (!await verifyReviewRefs(lineage, task, comparison.referenceEvidence, roots, currentReferenceRoots)) {
+      } else if (!await verifyReviewRefs(lineage, task, comparison.referenceEvidence, verificationPass, currentReferenceRoots)) {
         evidenceFreshnessVerified = false;
         referenceBindingsVerified = false;
         solutionReviewVerified = false;
@@ -485,7 +491,7 @@ export async function engineeringQualityGate(
         solutionReviewVerified = false;
         blockers.push(`Solution finding ${finding.key} references requirement(s) outside the current task.`);
       }
-      if (!await verifyReviewRefs(lineage, task, finding.evidence, roots, currentReferenceRoots, historicalLocalEvidence)) {
+      if (!await verifyReviewRefs(lineage, task, finding.evidence, verificationPass, currentReferenceRoots, historicalLocalEvidence)) {
         evidenceFreshnessVerified = false;
         solutionReviewVerified = false;
         blockers.push(`Solution finding evidence is stale, unauthorized or mismatched: ${finding.key}.`);
@@ -600,7 +606,7 @@ export async function engineeringQualityGate(
     const unreviewed = conventions.filter(item => item.status !== 'reviewed');
     if (unreviewed.length) attention.push(`${unreviewed.length} referenced convention(s) are not reviewed.`);
     for (const convention of conventions.filter(item => item.status === 'reviewed' && item.provenance === 'observed')) {
-      if (!await verifyRefs(lineage, convention.evidence, roots)) {
+      if (!await verifyRefs(lineage, convention.evidence, verificationPass)) {
         evidenceFreshnessVerified = false;
         blockers.push(`Reviewed convention evidence is stale, missing or mismatched: ${convention.key}.`);
       }
@@ -666,7 +672,7 @@ export async function engineeringQualityGate(
     ? await evaluateLinkqChecklist(lineage, task, resolved, roots, contractReviewReady, {
         evidenceFreshnessVerified, referenceBindingsVerified, solutionReviewVerified, deliberationVerified,
         impactReviewVerified, commandVerifications, scaleVerification
-      }, verificationRecords)
+      }, verificationRecords,semanticReviewPaths)
     : undefined;
   if (linkqChecklist) {
     const { counts } = linkqChecklist;
@@ -707,6 +713,13 @@ export async function engineeringQualityGate(
       linkqChecklist.complete = false;
     }
   }
+  if (!blockers.length && (!attention.length || linkqChecklist?.delivery === 'script_ready')) {
+    const unchanged = await measureEngineeringPhase('gate.final_evidence', () => verificationPass.recheck()).catch(() => false);
+    if (!unchanged) {
+      evidenceFreshnessVerified = false;
+      blockers.push('Referenced source or knowledge generation changed during verification; run the gate again.');
+    }
+  }
   if (linkqChecklist && (blockers.length || !baseGateReady || (attention.length && linkqChecklist.delivery !== 'script_ready'))) linkqChecklist.delivery = 'not_ready';
   const machineVerified = blockers.length === 0
     && attention.length === 0
@@ -729,6 +742,8 @@ export async function engineeringQualityGate(
     status: blockers.length ? 'blocked' : attention.length ? 'attention' : 'pass',
     blockers,
     attention,
+    ...(codeReview.length ? { codeReview } : {}),
+    ...(semanticReviewPaths.length ? {semanticReviewPaths} : {}),
     ...(linkqChecklist ? { linkqChecklist } : {}),
     assurance: {
       evidenceFreshnessVerified,

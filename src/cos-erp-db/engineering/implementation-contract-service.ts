@@ -7,20 +7,97 @@ import { executeDatabaseAction } from '../../main/database/service.js';
 import { verifyKnowledgeEvidence } from '../knowledge/service.js';
 import { readKnowledgeScope } from '../knowledge/store.js';
 import { readWorkbookFile } from '../knowledge/xlsx-workbook.js';
+import { inspectAuditedWorkbook } from './tlgp-audit.js';
+import { discoverRelatedWorkbookBindings } from './review-history.js';
+import { assertAdaptivePhaseScope, assertPhaseContract } from './adaptive-phase-guard.js';
 import type { EngineeringTask } from './contracts.js';
-import { implementationContractRequestSchema, type EngineeringImplementationContract } from './implementation-contract.js';
+import { implementationContractRequestSchema, type DatabaseReconciliation, type DatabaseReconciliationRequest, type EngineeringImplementationContract, type EngineeringImplementationPlan } from './implementation-contract.js';
 import { engineeringKnowledgeScope, type ResolvedEngineeringLineage } from './lineage.js';
 import { engineeringReferenceKnowledgeScope, verifyEngineeringAuthorizedReference } from './reference-service.js';
 import { engineeringDeliberationBasisHash, engineeringSolutionReviewBasisHash, getEngineeringTasks, putEngineeringTask } from './task-service.js';
 import { detectMappedLinkqWorkspace } from './profiles/linkq.js';
 import { isLinkqGeneratedAnalogue, linkqAnalogueKey } from './discovery.js';
+import { namedSqlConstraints, sqlConstraintKey, sqlText } from './linkq-sql-style.js';
+import { designerText, formBaseType, isMatchingDesigner, isWinFormsDesigner, maskSource, nativeDesignerFindings, sameFormBase } from './linkq-form-style.js';
+import { privateStaticMethods, privateInstanceMethods, undeclaredNativeHelpers } from './linkq-native-reuse.js';
+import { formDataAccessFindings, introducedFormDataAccess } from './linkq-form-data-access.js';
 
 const MAX_SOURCE_BYTES = 8 * 1024 * 1024;
 const identitySql = "SELECT DB_NAME() AS DatabaseName, CONVERT(nvarchar(256), SERVERPROPERTY('ServerName')) AS ServerName";
 type DatabaseQuery = typeof executeDatabaseAction;
 const digest = (value: Uint8Array | string) => createHash('sha256').update(value).digest('hex');
 
-export async function fileHash(real: string): Promise<string | null> {
+function cellPoint(ref: string): [number, number] | undefined {
+  const match = /^\$?([A-Z]{1,3})\$?([1-9]\d*)$/i.exec(ref);
+  if (!match) return;
+  const col = [...match[1]!.toUpperCase()].reduce((n, c) => n * 26 + c.charCodeAt(0) - 64, 0);
+  const row = Number(match[2]);
+  if (col > 16384 || row > 1048576) return;
+  return [col, row];
+}
+function locatorIncludes(locator: string, cell: string): boolean {
+  const point = cellPoint(cell);
+  if (!point) return false;
+  for (const m of locator.matchAll(/(?<![A-Za-z0-9_])\$?[A-Z]{1,3}\$?[1-9]\d*(?:\s*[:–—-]\s*\$?[A-Z]{1,3}\$?[1-9]\d*)?(?![A-Za-z0-9_])/gi)) {
+    const ends = m[0].split(/\s*[:–—-]\s*/);
+    const a = cellPoint(ends[0]!), b = cellPoint(ends[1] ?? ends[0]!);
+    if (a && b && point.every((value, i) => value >= Math.min(a[i]!, b[i]!) && value <= Math.max(a[i]!, b[i]!))) return true;
+  }
+  return false;
+}
+
+// Recompute from the actual bound workbook, not the agent's claimed list.
+// The gate verifies coverage and evidence identity, not the semantic truth
+// of a human/agent interpretation. Unrelated phase findings may be deferred
+// with an explicit reason; they are not silently accepted or implemented.
+export function workbookConsistencyBlockers(
+  buffer: Buffer, review: EngineeringImplementationPlan['workbookReview'][number],
+  plan: EngineeringImplementationPlan, task: Pick<EngineeringTask, 'decisions'>
+): string[] {
+  if (plan.mode === 'investigation' && !review.requirementTrace?.length) return [];
+  const scope = [...new Set((review.requirementTrace ?? []).map(trace => trace.sheet))];
+  const { inventory, sheets, findings } = inspectAuditedWorkbook(buffer, scope);
+  if (inventory.sourceHash !== review.sourceHash) return ['LINKQ_TLGP_AUDIT: workbook changed.'];
+  const decisions = review.auditDecisions ?? [];
+  const byId = new Map(decisions.map(d => [d.findingId, d]));
+  const expected = new Set(findings.map(f => f.id));
+  const blockers: string[] = [];
+  if (byId.size !== decisions.length) blockers.push('LINKQ_TLGP_AUDIT: duplicate finding decision.');
+  const missing = findings.filter(f => !byId.has(f.id));
+  if (missing.length) blockers.push('LINKQ_TLGP_AUDIT: ' + missing.length + ' findings require a recorded disposition. Run workbook_inspect mode audit for requirementTrace sheets. First IDs: ' + missing.slice(0, 6).map(f => f.id).join(', '));
+  const knownSource = new Set(plan.sourceEvidence.map(s => s.path));
+  const actualCells = new Map(sheets.map(s => [s.name, new Set(s.cells.map(c => c.ref))]));
+  for (const decision of decisions) {
+    if (!expected.has(decision.findingId)) { blockers.push('LINKQ_TLGP_AUDIT: unknown or out-of-scope finding ' + decision.findingId); continue; }
+    for (const ref of decision.evidence) {
+      const bound = ref.kind === 'workbook' ? actualCells.get(ref.sheet)?.has(ref.cell)
+        : ref.kind === 'source' ? knownSource.has(ref.path)
+        : ref.kind === 'database' ? plan.database.status === 'required' && plan.database.objects.some(o =>
+            o.connection === ref.connection && o.schema === ref.schema && o.name === ref.name)
+        : task.decisions.includes(ref.decision);
+      if (!bound) blockers.push('LINKQ_TLGP_AUDIT: unbound resolution evidence for ' + decision.findingId);
+    }
+    // An unresolved missing formula must not be claimed as resolved merely
+    // by citing the original cell that explicitly says it is unavailable.
+    const finding = findings.find(f => f.id === decision.findingId)!;
+    const touchesChange = (review.requirementTrace ?? []).some(trace => trace.disposition !== 'keep'
+      && finding.anchors.some(a => a.sheet === trace.sheet && locatorIncludes(trace.locator, a.cell)));
+    if (touchesChange && decision.disposition === 'deferred') {
+      blockers.push('LINKQ_TLGP_AUDIT: deferred finding overlaps an implemented requirement: ' + decision.findingId);
+    }
+    if (finding.kind === 'missing_formula' && decision.disposition === 'resolved'
+      && decision.evidence.every(ref => ref.kind === 'workbook' && finding.anchors.some(a => a.sheet === ref.sheet && a.cell === ref.cell))) {
+      blockers.push('LINKQ_TLGP_AUDIT: missing formula needs independent evidence or a recorded decision: ' + decision.findingId);
+    }
+    if (touchesChange && decision.disposition === 'not_applicable'
+      && decision.evidence.every(ref => ref.kind === 'workbook' && finding.anchors.some(a => a.sheet === ref.sheet && a.cell === ref.cell))) {
+      blockers.push('LINKQ_TLGP_AUDIT: dismissing an overlapping finding requires independent evidence: ' + decision.findingId);
+    }
+  }
+  return blockers;
+}
+
+async function contractFileBytes(real: string): Promise<Buffer | null> {
   let handle;
   try { handle = await fs.open(real, 'r'); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; }
@@ -32,8 +109,12 @@ export async function fileHash(real: string): Promise<string | null> {
     if (before.size !== bytes.length || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs || before.size !== after.size) {
       throw new Error('Contract evidence changed during capture: ' + real);
     }
-    return digest(bytes);
+    return bytes;
   } finally { await handle.close(); }
+}
+export async function fileHash(real: string): Promise<string | null> {
+  const bytes = await contractFileBytes(real);
+  return bytes === null ? null : digest(bytes);
 }
 function basis(task: EngineeringTask): string {
   // The implementation plan is stored separately; ordinary code/validation updates must not stale it.
@@ -42,6 +123,9 @@ function basis(task: EngineeringTask): string {
     solutionReviewStatus: task.solutionReviewStatus, solutionReviewRequired: task.solutionReviewRequired,
     prepared: task.prepared
   }));
+}
+export function implementationContractBasisCurrent(task: EngineeringTask): boolean {
+  return task.implementationContract?.basisHash === basis(task);
 }
 async function captureDatabase(connection: string, expected: string, role: 'target' | 'reference', query: DatabaseQuery) {
   const result = await query({ action: 'query', connection, sql: identitySql });
@@ -54,7 +138,7 @@ async function captureDatabase(connection: string, expected: string, role: 'targ
 
 // Fingerprint the declared live objects, not table contents. Read-only catalog queries
 // preserve compatibility with older SQL Server versions (no JSON or HASHBYTES size dependency).
-async function captureDatabaseObject(
+async function captureDatabaseObjectSnapshot(
   object: { connection: string; schema: string; name: string },
   database: string, query: DatabaseQuery
 ) {
@@ -95,11 +179,56 @@ async function captureDatabaseObject(
     LEFT JOIN sys.computed_columns cc ON cc.object_id = c.object_id AND cc.column_id = c.column_id
     WHERE ${filter} ORDER BY c.column_id`);
   if (type === 'U' && !columns.length) throw new Error('Table columns unavailable: ' + label);
-  return { connection: object.connection, schema: object.schema, name: object.name,
-    sha256: digest(JSON.stringify({ row, columns })) };
+  return { row, columns, sha256: digest(JSON.stringify({ row, columns })) };
 }
 
-function reviewBlockers(task: EngineeringTask): string[] {
+async function captureDatabaseObject(object: { connection: string; schema: string; name: string }, database: string, query: DatabaseQuery) {
+  const { sha256,row } = await captureDatabaseObjectSnapshot(object, database, query);
+  const definition=boundedProcedureDefinition(row);
+  return { connection: object.connection, schema: object.schema, name: object.name, sha256, ...(definition?{definition}:{}) };
+}
+
+function boundedProcedureDefinition(row:Awaited<ReturnType<typeof captureDatabaseObjectSnapshot>>['row']){
+  return String(row.ObjectType).trim()==='P'&&typeof row.Definition==='string'&&row.Definition.length<=256*1024?row.Definition:undefined;
+}
+const sameDatabaseObject = (a: {connection:string;schema:string;name:string}, b: {connection:string;schema:string;name:string}) =>
+  a.connection === b.connection && a.schema === b.schema && a.name === b.name;
+type DatabaseDrift = Pick<DatabaseReconciliationRequest, 'connection'|'schema'|'name'|'beforeSha256'|'observedSha256'> & {
+  compatibility: 'additive_columns' | 'review_required'; addedColumns: string[];
+};
+
+// Older contracts contain only the exact catalog hash. Reconstruct the old
+// table snapshot from an unchanged prefix, never from guessed column names.
+// Defaults/nullable columns do not prove positional INSERT or SELECT * safety;
+// the owning session still needs to review affected consumers.
+function additiveColumns(snapshot: Awaited<ReturnType<typeof captureDatabaseObjectSnapshot>>, previous: string): string[] {
+  if (String(snapshot.row.ObjectType).trim() !== 'U') return [];
+  for (let count = snapshot.columns.length - 1; count > 0; count--) {
+    if (digest(JSON.stringify({row:snapshot.row,columns:snapshot.columns.slice(0,count)})) !== previous) continue;
+    const added = snapshot.columns.slice(count);
+    if (added.every(c => typeof c.name === 'string' && c.is_identity === false && c.is_computed === false
+      && (c.is_nullable === true || typeof c.default_definition === 'string')
+      && !['timestamp','rowversion'].includes(String(c.type_name).toLowerCase()))) return added.map(c => String(c.name));
+    break;
+  }
+  return [];
+}
+
+// A changed procedure is not an additive schema change. The supplied old
+// definition must reproduce the original digest, including its SET options
+// and columns; a conservative signature check rejects changed interfaces.
+// Business/permission semantics still require the recorded review and tests.
+function reviewedModule(snapshot: Awaited<ReturnType<typeof captureDatabaseObjectSnapshot>>, previous: string, definition?: string): boolean {
+  if (!definition || String(snapshot.row.ObjectType).trim() !== 'P' || typeof snapshot.row.Definition !== 'string') return false;
+  const old = {...snapshot.row, Definition:definition,
+    DefinitionBytes: typeof snapshot.row.DefinitionBytes === 'string' ? String(Buffer.byteLength(definition,'utf16le')) : Buffer.byteLength(definition,'utf16le')};
+  if (digest(JSON.stringify({row:old,columns:snapshot.columns})) !== previous) return false;
+  const signature = (text:string) => /^\s*(?:CREATE(?:\s+OR\s+ALTER)?|ALTER)\s+PROC(?:EDURE)?\s+([\s\S]*?)^\s*AS\s*$/im.exec(text)?.[1]?.trim();
+  const before = signature(definition);
+  return Boolean(before && before === signature(snapshot.row.Definition));
+}
+
+export function reviewBlockers(task: EngineeringTask): string[] {
   const blockers: string[] = [];
   if (!task.prepared) blockers.push('Run prepare before designing the implementation.');
   if (task.openQuestions.length) blockers.push('Resolve outstanding task questions first.');
@@ -110,14 +239,29 @@ function reviewBlockers(task: EngineeringTask): string[] {
       && c.status !== 'investigate' && c.proposedDisposition !== 'investigate')))) blockers.push('Complete the current requirement comparison and solution review.');
   if (task.solutionFindings.some(f => ((f.disposition === 'decision_required' || f.disposition === 'must_address' || f.disposition === 'investigate') && f.decision === 'pending')
     || (f.disposition === 'must_address' && f.decision === 'rejected'))) blockers.push('Resolve material findings before implementation.');
-  if (task.deliberationStatus === 'pending' || task.deliberationBasisHash !== engineeringDeliberationBasisHash(task)
-    || (task.deliberationStatus === 'not_required' && (!task.deliberationSummary.trim() || task.solutionOptions.length || task.selectedOptionKey || task.deliberationQuestion.trim() || task.deliberationTriggers.length))
-    || (task.deliberationStatus === 'decided' && (task.solutionOptions.length < 2 || !task.selectedOptionKey
-      || !task.solutionOptions.some(o => o.key === task.selectedOptionKey) || !task.deliberationDecisionNote.trim()
-      || !task.deliberationQuestion.trim() || !task.deliberationTriggers.length || !task.deliberationSummary.trim()
-      || new Set(task.solutionOptions.map(o => o.key)).size !== task.solutionOptions.length
-      || task.solutionOptions.some(o => !o.tradeoffs.length || (o.key !== task.selectedOptionKey && !o.rejectedReason.trim()))))) {
-    blockers.push('Complete the existing deliberation decision on the current basis.');
+  if (task.deliberationStatus === 'pending' || task.deliberationBasisHash !== engineeringDeliberationBasisHash(task)) {
+    blockers.push('Complete the existing deliberation decision on the current basis using task_put and the current revision (pending or stale basis).');
+  }
+  if (task.deliberationStatus === 'not_required') {
+    const fields = [
+      !task.deliberationSummary.trim() && 'nonempty deliberationSummary',
+      task.solutionOptions.length && 'empty solutionOptions',
+      task.selectedOptionKey && 'null selectedOptionKey',
+      task.deliberationQuestion.trim() && 'empty deliberationQuestion',
+      task.deliberationTriggers.length && 'empty deliberationTriggers'
+    ].filter(Boolean);
+    if (fields.length) blockers.push('Deliberation not_required requires: ' + fields.join(', ') + '.');
+  } else if (task.deliberationStatus === 'decided') {
+    const fields = [
+      (task.solutionOptions.length < 2 || new Set(task.solutionOptions.map(o => o.key)).size !== task.solutionOptions.length) && '2–3 distinct solutionOptions',
+      (!task.selectedOptionKey || !task.solutionOptions.some(o => o.key === task.selectedOptionKey)) && 'selectedOptionKey matching an option',
+      !task.deliberationDecisionNote.trim() && 'deliberationDecisionNote',
+      !task.deliberationQuestion.trim() && 'deliberationQuestion',
+      !task.deliberationTriggers.length && 'deliberationTriggers',
+      !task.deliberationSummary.trim() && 'deliberationSummary',
+      task.solutionOptions.some(o => !o.tradeoffs.length || (o.key !== task.selectedOptionKey && !o.rejectedReason.trim())) && 'tradeoffs for each option and rejectedReason for alternatives'
+    ].filter(Boolean);
+    if (fields.length) blockers.push('Deliberation decided requires: ' + fields.join(', ') + '.');
   }
   return blockers;
 }
@@ -127,7 +271,8 @@ function reviewBlockers(task: EngineeringTask): string[] {
 // after edits. Other evidence retains the ordinary live freshness requirement.
 async function verifyPreCodeEvidence(
   resolved: ResolvedEngineeringLineage, task: EngineeringTask, roots: readonly Root[],
-  files: EngineeringImplementationContract['files']
+  files: EngineeringImplementationContract['files'],
+  historical:EngineeringImplementationContract['preCodeEvidence']=[]
 ): Promise<EngineeringImplementationContract['preCodeEvidence']> {
   const localScope = engineeringKnowledgeScope(resolved.lineage);
   const grouped = new Map<string, Map<string, { evidenceId: string; contentHash: string }>>();
@@ -152,7 +297,11 @@ async function verifyPreCodeEvidence(
   if ([...grouped.values()].reduce((sum, refs) => sum + refs.size, 0) > 512) throw new Error('Pre-code review evidence exceeds bounded capture; narrow task scope.');
   const receipts: EngineeringImplementationContract['preCodeEvidence'] = [];
   for (const [scope, refs] of grouped) {
-    const items = [...refs.values()];
+    // On journal-backed resume only, already captured original planned-file
+    // evidence is historical. The planned current bytes are checked separately
+    // against the server-owned journal. All other dependencies stay live.
+    const items = [...refs.values()].filter(ref=>scope!==localScope||!historical.some(h=>
+      h.evidenceId===ref.evidenceId&&h.contentHash===ref.contentHash&&files.some(f=>f.realIdentity===h.realIdentity&&f.beforeSha256===h.sourceHash)));
     const snapshot = await readKnowledgeScope(scope);
     const indexed = new Map(snapshot.evidence.map(item => [item.id, item]));
     for (let offset = 0; offset < items.length; offset += 20) {
@@ -191,6 +340,52 @@ export async function putImplementationContract(
   const blockers = reviewBlockers(task);
   if (blockers.length) throw new Error(blockers.join(' '));
   const plan = input.plan;
+  const phaseOwner = await assertAdaptivePhaseScope(resolved.lineage, task, []);
+  if (task.workbookBindings.length && (plan.mode !== 'investigation' || phaseOwner)) {
+    if (!task.requirements.length) throw new Error('LINKQ_TLGP_TRACE: record explicit scoped workbook requirements before implementation.');
+    const covered = new Set<string>();
+    const sourcePaths = new Set([...plan.sourceEvidence.map(s => s.path), ...plan.files.map(f => f.path)]);
+    const planned = new Set(plan.files.map(f => f.path));
+    for (const review of plan.workbookReview) {
+      const binding = task.workbookBindings.find(b => b.virtualPath === review.path && b.sourceHash === review.sourceHash);
+      if (!binding) throw new Error('LINKQ_TLGP_TRACE: trace must use a task-bound workbook.');
+      for (const trace of review.requirementTrace ?? []) {
+        if (!task.requirements.includes(trace.requirement) || !binding.visibleSheets.includes(trace.sheet)) {
+          throw new Error('LINKQ_TLGP_TRACE: unknown scoped requirement or non-visible sheet: ' + trace.sheet);
+        }
+        const comparison = task.requirementComparisons.find(c => c.requirement === trace.requirement);
+        if (!comparison || comparison.proposedDisposition !== trace.disposition) throw new Error('LINKQ_TLGP_TRACE: disposition must match reviewed requirement comparison: ' + trace.requirement);
+        if (trace.sourcePaths.some(p => !sourcePaths.has(p))) throw new Error('LINKQ_TLGP_TRACE: unbound source or planned path: ' + trace.requirement);
+        if (trace.databaseObjects.some(o => plan.database.status !== 'required' || !plan.database.objects.some(d =>
+          d.connection === o.connection && d.schema === o.schema && d.name === o.name))) {
+          throw new Error('LINKQ_TLGP_TRACE: unbound database object: ' + trace.requirement);
+        }
+        if (!trace.sourcePaths.length && !trace.databaseObjects.length) throw new Error('LINKQ_TLGP_TRACE: map a requirement to actual source or database evidence: ' + trace.requirement);
+        if (trace.disposition !== 'keep' && !trace.sourcePaths.some(p => planned.has(p))) throw new Error('LINKQ_TLGP_TRACE: implementation must map to a planned change: ' + trace.requirement);
+        covered.add(trace.requirement);
+      }
+    }
+    const missing = task.requirements.filter(r => !covered.has(r));
+    if (missing.length) throw new Error('LINKQ_TLGP_TRACE: missing requirement mapping: ' + missing.slice(0, 5).join('; '));
+  }
+  if (plan.mode === 'reference_port' || task.authorizedReferences.some(r => r.role === 'implementation_reference')) {
+    for (const addition of plan.additions) {
+      const proof = addition.scopeProof;
+      const finding = proof && task.solutionFindings.find(f => f.key === proof.findingKey);
+      const addressed = finding?.disposition === 'must_address' || (proof?.basis === 'explicit_user_scope' && finding?.disposition === 'decision_required');
+      const accepted = finding?.decision === 'accepted' || (proof?.basis !== 'explicit_user_scope' && finding?.decision === 'not_required');
+      if (!proof || !finding || !addressed || !accepted || !finding.evidence.length
+        || !finding.affectedRequirements.some(r => task.requirements.includes(r))) {
+        throw new Error('Reference-port addition requires a reviewed, in-scope evidence-backed finding (not an advisory risk): ' + addition.symbol);
+      }
+      if (proof.basis === 'reference_behavior' && !finding.evidence.some(e => e.origin === 'authorized_reference')) {
+        throw new Error('Reference behavior addition requires evidence from the designated reference: ' + addition.symbol);
+      }
+      if (proof.basis === 'required_target_incompatibility' && !finding.evidence.some(e => e.origin === 'current_project')) {
+        throw new Error('Target incompatibility addition requires current-project evidence: ' + addition.symbol);
+      }
+    }
+  }
   const references = [];
   for (const ref of task.authorizedReferences) {
     const checked = await verifyEngineeringAuthorizedReference(ref, roots);
@@ -253,7 +448,10 @@ export async function putImplementationContract(
       || review.reviewedSheets.length !== binding.visibleSheets.length
       || binding.visibleSheets.some(sheet => !review.reviewedSheets.includes(sheet))) throw new Error('Review all and only visible sheets of ' + binding.virtualPath);
     const workbook = await resolvePath(roots, binding.virtualPath);
-    if (digest(await readWorkbookFile(workbook.real)) !== binding.sourceHash) throw new Error('Task workbook changed; re-prepare.');
+    const bytes = await readWorkbookFile(workbook.real);
+    if (digest(bytes) !== binding.sourceHash) throw new Error('Task workbook changed; re-prepare.');
+    const auditBlockers = workbookConsistencyBlockers(bytes, review, plan, task);
+    if (auditBlockers.length) throw new Error(auditBlockers.join(' '));
   }
   const files: EngineeringImplementationContract['files'] = [];
   for (const item of plan.files) {
@@ -261,11 +459,34 @@ export async function putImplementationContract(
     if (!isContained(current, file.real) || references.some(ref => isContained(ref.real, file.real))) throw new Error('Planned change outside writable target or inside read-only reference: ' + item.path);
     const realIdentity = nativePathIdentity(file.real);
     if (files.some(f => f.realIdentity === realIdentity)) throw new Error('Duplicate planned change: ' + item.path);
-    const beforeSha256 = await fileHash(file.real);
+    const bytes = await contractFileBytes(file.real);
+    const beforeSha256 = bytes === null ? null : digest(bytes);
     if ((item.action === 'create') !== (beforeSha256 === null)) throw new Error('Planned action does not match existing file state: ' + item.path);
     if (item.action !== 'create' && !sources.some(s => s.realIdentity === realIdentity)) throw new Error('Read existing file before planning its modification or deletion: ' + item.path);
-    files.push({ path: file.virtual, realIdentity, beforeSha256, action: item.action, layer: item.layer });
+    const beforeSqlConstraintKeys = item.action === 'modify' && bytes && /\.sql$/i.test(file.virtual)
+      && ['sql', 'metadata'].includes(item.layer)
+      ? namedSqlConstraints(sqlText(bytes)).map(d => sqlConstraintKey(d.schema, d.table, d.name, d.type))
+      : undefined;
+    const beforeDesignerFindingKeys = item.action === 'modify' && bytes && item.layer === 'form' && isWinFormsDesigner(file.virtual)
+      ? nativeDesignerFindings(designerText(bytes)).map(f => f.key) : undefined;
+    const formScope = item.layer === 'form' || /^frm[^\\/]*\.cs$/i.test(path.basename(file.virtual))
+      || (plan.form.kind !== 'none' && sources.some(s=>s.realIdentity===realIdentity&&s.role==='target'));
+    const beforePrivateStaticMethods = formScope && /\.cs$/i.test(file.virtual)
+      && !isLinkqGeneratedAnalogue(file.virtual) && item.action !== 'delete'
+      ? bytes ? privateStaticMethods(designerText(bytes)) : [] : undefined;
+    const beforeFormDataAccessKeys = beforePrivateStaticMethods !== undefined
+      ? bytes ? formDataAccessFindings(designerText(bytes)).map(f => f.key) : [] : undefined;
+    const beforePrivateInstanceMethods = beforePrivateStaticMethods !== undefined
+      ? bytes ? privateInstanceMethods(designerText(bytes)) : [] : undefined;
+    files.push({ path: file.virtual, realIdentity, beforeSha256, action: item.action, layer: item.layer,
+      beforeSqlConstraintKeys, beforeDesignerFindingKeys, beforePrivateStaticMethods, beforePrivateInstanceMethods, beforeFormDataAccessKeys });
   }
+  if (plan.mode !== 'investigation' && !task.workbookBindings.length) {
+    const inherited = await discoverRelatedWorkbookBindings(resolved.lineage, task.key, files.map(f => f.path));
+    if (inherited.length) throw new Error('LINKQ_TLGP_BINDING: exact target has prior workbook provenance; prepare with the target paths or explicit current workbook: ' + inherited.map(b => b.virtualPath).join(', '));
+  }
+  await assertAdaptivePhaseScope(resolved.lineage, task, files.map(f => f.path));
+  assertPhaseContract(phaseOwner, plan, sources.map(s => s.path), files.map(f => f.path));
   if (plan.mode === 'investigation' ? files.length !== 0 : files.length === 0) throw new Error('Investigation must have no changes; implementation must list exact planned files.');
   if (plan.mode === 'investigation' && Object.values(plan.layerDecisions).some(item => item.disposition === 'apply')) {
     throw new Error('Investigation cannot authorize implementation layers.');
@@ -287,6 +508,65 @@ export async function putImplementationContract(
       || (await planned(designer, 'create'))?.layer !== 'form'
       || (await planned(resource, 'create'))?.layer !== 'form') {
       throw new Error('New WinForms form requires matching planned .cs/.Designer.cs/.resx files.');
+    }
+  }
+  // A template is a real same-family triplet, not a free-text promise or
+  // three independent analogues. Freeze companion bytes with the contract.
+  const templateTargets = new Set<string>();
+  for (const template of plan.nativeFormTemplates ?? []) {
+    const targetDesigner = await planned(template.designer);
+    if (!targetDesigner || targetDesigner.action === 'delete' || targetDesigner.layer !== 'form'
+        || !isWinFormsDesigner(targetDesigner.path) || templateTargets.has(targetDesigner.realIdentity)) {
+      throw new Error('LINKQ_NATIVE_FORM_TEMPLATE: bind one template to each planned Designer: ' + template.designer);
+    }
+    templateTargets.add(targetDesigner.realIdentity);
+    const code = await resolvePath(roots, template.codeTemplate, { base: resolved.workspace.virtual });
+    const designer = await resolvePath(roots, template.designerTemplate, { base: resolved.workspace.virtual });
+    const resource = await resolvePath(roots, template.resourceTemplate, { base: resolved.workspace.virtual });
+    const codeId = nativePathIdentity(code.real);
+    const codeIndex = sources.findIndex((s, i) => s.realIdentity === codeId && s.role === 'analogue'
+      && plan.sourceEvidence[i]?.classification === 'convention');
+    const codeSource = sources[codeIndex];
+    if (!codeSource || !/\.cs$/i.test(code.real) || isWinFormsDesigner(code.real)
+        || !isWinFormsDesigner(designer.real)
+        || nativePathIdentity(designer.real).replace(/\.designer\.cs$/i, '') !== codeId.replace(/\.cs$/i, '')
+        || !/\.resx$/i.test(resource.real)
+        || nativePathIdentity(resource.real).replace(/\.resx$/i, '') !== codeId.replace(/\.cs$/i, '')) {
+      throw new Error('LINKQ_NATIVE_FORM_TEMPLATE: select a bound convention analogue and its matching Designer/resource triplet.');
+    }
+    const templateBytes = await contractFileBytes(code.real);
+    const baseType = templateBytes && formBaseType(designerText(templateBytes), path.basename(code.real, path.extname(code.real)));
+    if (!templateBytes || digest(templateBytes) !== codeSource.sha256 || !baseType) {
+      throw new Error('LINKQ_NATIVE_FORM_TEMPLATE: template code is stale or does not declare a partial form base type.');
+    }
+    for (const companion of [designer, resource]) {
+      const identity = nativePathIdentity(companion.real);
+      if (files.some(f => f.realIdentity === identity || f.realIdentity === codeId)) {
+        throw new Error('LINKQ_NATIVE_FORM_TEMPLATE: template triplet must remain immutable.');
+      }
+      const bytes = await contractFileBytes(companion.real);
+      if (!bytes) throw new Error('LINKQ_NATIVE_FORM_TEMPLATE: companion file missing: ' + companion.virtual);
+      if (companion === designer && !isMatchingDesigner(designerText(bytes), path.basename(code.real, path.extname(code.real)))) {
+        throw new Error('LINKQ_NATIVE_FORM_TEMPLATE: template Designer must declare the matching partial class and InitializeComponent.');
+      }
+      const sha256 = digest(bytes);
+      const previous = sources.find(s => s.realIdentity === identity);
+      if (previous && previous.sha256 !== sha256) throw new Error('LINKQ_NATIVE_FORM_TEMPLATE: companion changed: ' + companion.virtual);
+      if (!previous) sources.push({ path: companion.virtual, realIdentity: identity, sha256,
+        role: 'runtime', referenceRootIdentity: codeSource.referenceRootIdentity });
+    }
+    targetDesigner.nativeFormTemplate = { code: codeSource.path, designer: designer.virtual, resource: resource.virtual, baseType };
+  }
+  if (sources.length > 32) throw new Error('Bound source and template evidence exceeds 32 files; split independent form work.');
+  for (const file of files) {
+    if (file.action !== 'create' || file.layer !== 'form' || !isWinFormsDesigner(file.path)) continue;
+    if (!templateTargets.has(file.realIdentity)) {
+      throw new Error('LINKQ_NATIVE_FORM_TEMPLATE: new Designer requires a bound native template triplet: ' + file.path);
+    }
+    const stem = file.realIdentity.replace(/\.designer\.cs$/i, '');
+    if (!files.some(f => f.realIdentity === stem + '.cs' && f.action === 'create' && f.layer === 'form')
+      || !files.some(f => f.realIdentity === stem + '.resx' && f.action === 'create' && f.layer === 'form')) {
+      throw new Error('LINKQ_NATIVE_FORM_TEMPLATE: new Designer requires planned matching code and resource files: ' + file.path);
     }
   }
   for (const file of files) {
@@ -351,38 +631,170 @@ export async function putImplementationContract(
 
 export async function checkImplementationContract(
   resolved: ResolvedEngineeringLineage, task: EngineeringTask, roots: readonly Root[], phase: 'before' | 'after',
-  query: DatabaseQuery = executeDatabaseAction
-): Promise<{ status: 'not_required' | 'ready_for_implementation' | 'review_ready' | 'blocked'; blockers: string[] }> {
+  query: DatabaseQuery = executeDatabaseAction,
+  resumeExpected?:ReadonlyMap<string,string|null>,
+  databaseReview?:readonly DatabaseReconciliationRequest[]
+): Promise<{ status: 'not_required' | 'ready_for_implementation' | 'review_ready' | 'blocked'; blockers: string[]; codeReview?: string[]; semanticReviewPaths?: string[]; databaseDrift?:DatabaseDrift[]; databaseReconciliations?:DatabaseReconciliation[] }> {
   if (!task.implementationContractRequired) return await detectMappedLinkqWorkspace(resolved.workspace.real)
     ? { status: 'blocked', blockers: ['Mapped LinkQ task requires prepare and a pre-code implementation contract.'] }
     : { status: 'not_required', blockers: [] };
   const contract = task.implementationContract;
   if (!contract) return { status: 'blocked', blockers: ['Missing LinkQ pre-code implementation contract.'] };
   const blockers: string[] = [];
+  const databaseDrift:DatabaseDrift[]=[];
+  const databaseReconciliations:DatabaseReconciliation[]=[];
+  if(databaseReview && (phase!=='before'||!resumeExpected))
+    return {status:'blocked',blockers:['Database reconciliation requires journal-backed recovery.']};
+  if(resumeExpected&&(phase!=='before'||resumeExpected.size!==contract.files.length||contract.files.some(f=>!resumeExpected.has(f.realIdentity))))
+    return {status:'blocked',blockers:['Invalid internal patch journal scope.']};
+  const codeReview: string[] = [];
+  const semanticReviewPaths = new Set<string>();
   if (contract.basisHash !== basis(task)) blockers.push('Implementation contract is stale: task requirements, review, references or decisions changed.');
   if (phase === 'before') blockers.push(...reviewBlockers(task));
   if (phase === 'before') {
-    try { await verifyPreCodeEvidence(resolved, task, roots, contract.files); }
+    try {
+      const owner = await assertAdaptivePhaseScope(resolved.lineage, task, contract.files.map(f => f.path));
+      assertPhaseContract(owner, contract.plan, contract.sources.map(s => s.path), contract.files.map(f => f.path));
+    } catch (error) { blockers.push(error instanceof Error ? error.message : String(error)); }
+    try { await verifyPreCodeEvidence(resolved, task, roots, contract.files,resumeExpected?contract.preCodeEvidence:[]); }
     catch (error) { blockers.push(error instanceof Error ? error.message : String(error)); }
   }
   const actualChanges = new Set<string>();
   const plannedByIdentity = new Map(contract.files.map(f => [f.realIdentity, f]));
+  // Read immutable, explicitly bound SQL source only when an introduced name needs
+  // evidence. An edited source or unrelated table cannot justify its own new name.
+  let sourceConstraintKeys: Set<string> | undefined;
+  const readSourceConstraintKeys = async () => {
+    if (sourceConstraintKeys) return sourceConstraintKeys;
+    const keys = new Set<string>();
+    for (const [index, source] of contract.sources.entries()) {
+      const classification = contract.plan.sourceEvidence[index]?.classification;
+      if (!/\.sql$/i.test(source.path) || plannedByIdentity.has(source.realIdentity)
+        || (source.role !== 'target' && !(source.role === 'analogue'
+          && (classification === 'convention' || classification === 'business_rule')))) continue;
+      const file = await resolvePath(roots, source.path);
+      if (nativePathIdentity(file.real) !== source.realIdentity) throw new Error('SQL source identity changed: ' + source.path);
+      const bytes = await contractFileBytes(file.real);
+      if (!bytes || digest(bytes) !== source.sha256) throw new Error('SQL source content changed: ' + source.path);
+      for (const d of namedSqlConstraints(sqlText(bytes))) {
+        if (d.schema && d.table) keys.add(sqlConstraintKey(d.schema, d.table, d.name, d.type));
+      }
+    }
+    sourceConstraintKeys = keys;
+    return keys;
+  };
   for (const file of contract.files) {
     try {
       const current = await resolvePath(roots, file.path, { allowMissing: true });
       if (!isContained(resolved.workspace.real, current.real) || nativePathIdentity(current.real) !== file.realIdentity) throw new Error('path identity changed');
       const hash = await fileHash(current.real);
       if (hash !== file.beforeSha256) actualChanges.add(file.realIdentity);
-      if (phase === 'before' && hash !== file.beforeSha256) blockers.push('Planned file changed before implementation check: ' + file.path);
+      if (phase === 'before' && hash !== (resumeExpected?resumeExpected.get(file.realIdentity):file.beforeSha256))
+        blockers.push((resumeExpected?'Planned file changed outside recorded patch journal: ':'Planned file changed before implementation check: ') + file.path);
       if (phase === 'after' && hash !== file.beforeSha256 && ((file.action === 'delete') !== (hash === null))) blockers.push('Actual file operation does not match plan: ' + file.path);
+      const formScope = file.layer==='form' || /^frm[^\\/]*\.cs$/i.test(path.basename(file.path))
+        || (contract.plan.form.kind!=='none'&&contract.sources.some(s=>s.realIdentity===file.realIdentity&&s.role==='target'));
+      if (phase === 'after' && hash && hash!==file.beforeSha256 && formScope && /\.cs$/i.test(file.path) && !isLinkqGeneratedAnalogue(file.path)) {
+        const bytes = await contractFileBytes(current.real);
+        if (!bytes || digest(bytes) !== hash) throw new Error('C# changed during native helper review');
+        const sourceText=designerText(bytes);
+        const declared = contract.plan.additions.filter(a => a.kind === 'helper').map(a => a.symbol);
+        for (const helper of file.beforePrivateStaticMethods===undefined ? []
+          : undeclaredNativeHelpers(file.beforePrivateStaticMethods, privateStaticMethods(sourceText), declared)) {
+          blockers.push('LINKQ_UNDECLARED_HELPER: ' + file.path + ' — ' + helper + ': new private static method was not declared in the admitted plan. Reuse the native API or document why this method is required before editing.');
+        }
+        const findings=formDataAccessFindings(sourceText);
+        const introduced=introducedFormDataAccess(file.beforeFormDataAccessKeys??[],findings);
+        const instanceCandidates=undeclaredNativeHelpers(file.beforePrivateInstanceMethods??[],privateInstanceMethods(sourceText),[]);
+        if(instanceCandidates.length){
+          semanticReviewPaths.add(file.path);
+          codeReview.push('LINKQ_INSTANCE_METHOD_CANDIDATE: '+file.path+' — '+instanceCandidates.slice(0,20).join(', ')+'; distinguish lifecycle/event handlers from unnecessary helpers.');
+        }
+        // Genuine WinForms code-behind needs a current semantic review even
+        // when the lexical prefilter finds nothing. Never rely on a layer label
+        // alone to exclude a form target. Do not force Designer boilerplate.
+        const actualForm=/^frm[^\\/]*\.cs$/i.test(path.basename(file.path))
+          || /\bclass\s+\w+\s*:\s*(?:[\w.]+\.)?(?:frm\w+|Form)\b/.test(maskSource(sourceText));
+        if(actualForm||introduced.length||sourceText.includes('"""')) semanticReviewPaths.add(file.path);
+        for(const finding of introduced.slice(0,20)){
+          codeReview.push('LINKQ_FORM_DATA_ACCESS_CANDIDATE: '+file.path+':'+finding.line+' — '+finding.api+'; resolve against the actual semantic snapshot and original delta.');
+        }
+        if(introduced.length>20)codeReview.push('LINKQ_FORM_DATA_ACCESS_CANDIDATE: '+file.path+' — additional occurrences require semantic review.');
+      }
       if (phase === 'after' && hash === file.beforeSha256) blockers.push('Planned file has no observed implementation delta: ' + file.path);
+      if (phase === 'after' && hash && file.layer === 'form' && isWinFormsDesigner(file.path)
+        && (file.action === 'create' || file.beforeDesignerFindingKeys !== undefined || file.nativeFormTemplate)) {
+        const bytes = await contractFileBytes(current.real);
+        if (!bytes || digest(bytes) !== hash) throw new Error('Designer changed during native-style review');
+        const previous = new Set(file.nativeFormTemplate || file.action === 'create' ? [] : file.beforeDesignerFindingKeys ?? []);
+        const findings = nativeDesignerFindings(designerText(bytes)).filter(f => !previous.has(f.key));
+        for (const finding of findings.slice(0, 20)) {
+          blockers.push('LINKQ_FORM_NATIVE_STYLE: ' + file.path + ':' + finding.line + ' — ' + finding.message);
+        }
+        if (findings.length > 20) blockers.push('LINKQ_FORM_NATIVE_STYLE: ' + file.path + ' — ' + (findings.length - 20) + ' additional structural omissions; review entire Designer.');
+        if (file.nativeFormTemplate) {
+          const codePath = file.path.replace(/\.designer\.cs$/i, '.cs');
+          const code = await resolvePath(roots, codePath);
+          const codeBytes = await contractFileBytes(code.real);
+          const className = path.basename(code.real, path.extname(code.real));
+          const baseType = codeBytes && formBaseType(designerText(codeBytes), className);
+          if (!baseType || !sameFormBase(file.nativeFormTemplate.baseType, baseType)) {
+            blockers.push('LINKQ_FORM_NATIVE_STYLE: ' + codePath + ' — expected native base ' + file.nativeFormTemplate.baseType + ', actual ' + (baseType ?? 'missing') + '.');
+          }
+          if (!isMatchingDesigner(designerText(bytes), className)) blockers.push('LINKQ_FORM_NATIVE_STYLE: ' + file.path + ' — partial class/InitializeComponent must match code-behind.');
+        }
+      }
+      if (phase === 'after' && (file.action === 'create' || file.beforeSqlConstraintKeys !== undefined) && hash && /\.sql$/i.test(file.path)
+        && ['sql', 'metadata'].includes(file.layer)) {
+        const bytes = await contractFileBytes(current.real);
+        if (!bytes || digest(bytes) !== hash) throw new Error('SQL changed during native-style review');
+        const key = sqlConstraintKey;
+        const previous = new Set(file.beforeSqlConstraintKeys ?? []);
+        let declarations = namedSqlConstraints(sqlText(bytes))
+          .filter(d => !previous.has(key(d.schema, d.table, d.name, d.type)));
+        if (declarations.length) {
+          const sources = await readSourceConstraintKeys();
+          declarations = declarations.filter(d => !sources.has(key(d.schema, d.table, d.name, d.type)));
+        }
+        const evidenced = new Set<string>();
+        // Only look up existing constraints on explicitly bound objects. Do not infer a
+        // naming convention from a constraint on an unrelated table or customer.
+        const literal = (value: string) => "N'" + value.replaceAll("'", "''") + "'";
+        for (const db of contract.databaseIdentities) {
+          const relevant = declarations.filter(d => contract.databaseObjects.some(o =>
+            o.connection === db.connection && o.schema.toUpperCase() === d.schema.toUpperCase()
+            && o.name.toUpperCase() === d.table.toUpperCase()));
+          if (!relevant.length) continue;
+          const filter = [...new Set(relevant.map(d => '(s.name = ' + literal(d.schema)
+            + ' AND t.name = ' + literal(d.table) + ' AND o.name = ' + literal(d.name)
+            + ' AND o.type = ' + literal(d.type) + ')'))].join(' OR ');
+          const proof = await query({ action: 'query', connection: db.connection, sql:
+            'SELECT s.name AS SchemaName, t.name AS TableName, o.name AS ConstraintName, o.type AS ConstraintType'
+            + ' FROM sys.objects o JOIN sys.tables t ON t.object_id = o.parent_object_id'
+            + ' JOIN sys.schemas s ON s.schema_id = t.schema_id WHERE ' + filter });
+          if (proof.action !== 'query' || proof.truncated || proof.database.toUpperCase() !== db.database.toUpperCase()) {
+            throw new Error('Named constraint evidence incomplete or wrong database');
+          }
+          for (const row of proof.rows) {
+            if (typeof row.SchemaName === 'string' && typeof row.TableName === 'string'
+              && typeof row.ConstraintName === 'string' && typeof row.ConstraintType === 'string') {
+              evidenced.add(key(row.SchemaName, row.TableName, row.ConstraintName, row.ConstraintType.trim()));
+            }
+          }
+        }
+        for (const d of declarations) if (!evidenced.has(key(d.schema, d.table, d.name, d.type))) {
+          blockers.push('LINKQ_SQL_NATIVE_STYLE: ' + file.path + ':' + d.line + ' — named '
+            + (d.type === 'PK' ? 'PRIMARY KEY' : 'DEFAULT') + ' ' + d.name
+            + ' has no same-table bound SQL source or live constraint evidence. Follow the actual native declaration; preserve evidenced existing names.');
+        }
+      }
     } catch (error) { blockers.push('Planned file unavailable: ' + file.path + ' (' + (error instanceof Error ? error.message : String(error)) + ')'); }
   }
   for (const source of contract.sources) {
     try {
-      const file = await resolvePath(roots, source.path, { allowMissing: phase === 'after' && plannedByIdentity.has(source.realIdentity) });
+      const file = await resolvePath(roots, source.path, { allowMissing: (phase === 'after'||Boolean(resumeExpected)) && plannedByIdentity.has(source.realIdentity) });
       if (nativePathIdentity(file.real) !== source.realIdentity) throw new Error('path identity changed');
-      if (source.referenceRootIdentity || phase === 'before' || !plannedByIdentity.has(source.realIdentity)) {
+      if (source.referenceRootIdentity || (phase === 'before'&&!resumeExpected) || !plannedByIdentity.has(source.realIdentity)) {
         if (await fileHash(file.real) !== source.sha256) throw new Error('source content changed');
       }
     } catch (error) { blockers.push('Contract source stale or unavailable: ' + source.path + ' (' + (error instanceof Error ? error.message : String(error)) + ')'); }
@@ -404,8 +816,16 @@ export async function checkImplementationContract(
   for (const binding of task.workbookBindings) {
     try {
       const file = await resolvePath(roots, binding.virtualPath);
-      if (digest(await readWorkbookFile(file.real)) !== binding.sourceHash) throw new Error('source changed');
+      const bytes = await readWorkbookFile(file.real);
+      if (digest(bytes) !== binding.sourceHash) throw new Error('source changed');
+      const review = contract.plan.workbookReview.find(r => r.path === binding.virtualPath && r.sourceHash === binding.sourceHash);
+      if (!review) blockers.push('LINKQ_TLGP_AUDIT: missing workbook review: ' + binding.virtualPath);
+      else blockers.push(...workbookConsistencyBlockers(bytes, review, contract.plan, task));
     } catch { blockers.push('Task workbook stale or unavailable: ' + binding.virtualPath); }
+  }
+  if (phase === 'before' && contract.plan.mode !== 'investigation' && !task.workbookBindings.length) {
+    const inherited = await discoverRelatedWorkbookBindings(resolved.lineage, task.key, contract.files.map(f => f.path));
+    if (inherited.length) blockers.push('LINKQ_TLGP_BINDING: prior workbook provenance is missing from this contract.');
   }
   for (const db of contract.databaseIdentities) {
     try {
@@ -418,9 +838,36 @@ export async function checkImplementationContract(
       const db = contract.plan.database.status === 'required'
         ? contract.plan.database.connections.find(item => item.connection === object.connection) : undefined;
       if (!db) throw new Error('connection not declared');
-      const current = await captureDatabaseObject(object, db.expectedDatabase, query);
-      if (current.sha256 !== object.sha256) throw new Error('definition or columns changed');
+      const history=(contract.databaseReconciliations??[]).filter(r=>sameDatabaseObject(r,object));
+      let expected=object.sha256;
+      for(const entry of history){
+        if(entry.beforeSha256!==expected)throw new Error('database reconciliation history is inconsistent');
+        expected=entry.observedSha256;
+      }
+      const current = await captureDatabaseObjectSnapshot(object, db.expectedDatabase, query);
+      if (current.sha256 !== expected) {
+        const addedColumns=additiveColumns(current,expected);
+        const drift:DatabaseDrift={connection:object.connection,schema:object.schema,name:object.name,beforeSha256:expected,
+          observedSha256:current.sha256,compatibility:addedColumns.length?'additive_columns':'review_required',addedColumns};
+        databaseDrift.push(drift);
+        const reviews=databaseReview?.filter(r=>sameDatabaseObject(r,object))??[];
+        const review=reviews[0];
+        if(db.role!=='target'||reviews.length!==1||!review||review.beforeSha256!==expected||review.observedSha256!==current.sha256)
+          throw new Error('definition or columns changed');
+        const previousDefinition=review.previousDefinition??(history.length?history.at(-1)?.observedDefinition:object.definition);
+        const compatibility=addedColumns.length?'additive_columns':reviewedModule(current,expected,previousDefinition)?'reviewed_module':null;
+        if(!compatibility)throw new Error('compatibility not established against the original snapshot');
+        databaseReconciliations.push({connection:object.connection,schema:object.schema,name:object.name,beforeSha256:expected,
+          observedSha256:current.sha256,reviewNote:review.reviewNote,compatibility,addedColumns,recordedAt:new Date().toISOString(),
+          ...(compatibility==='reviewed_module'?{previousDefinition,observedDefinition:boundedProcedureDefinition(current.row)}:{})});
+      }
     } catch (error) { blockers.push('Contract SQL object stale or unavailable: ' + object.connection + ':' + object.schema + '.' + object.name + ' (' + (error instanceof Error ? error.message : String(error)) + ')'); }
   }
-  return { status: blockers.length ? 'blocked' : phase === 'before' ? 'ready_for_implementation' : 'review_ready', blockers };
+  if(databaseReview && (databaseReview.length!==databaseReconciliations.length
+    || (contract.databaseReconciliations?.length??0)+databaseReconciliations.length>256))
+    blockers.push('Database reconciliation must cover exactly the reviewed changed target objects; no stale or unbound review is accepted.');
+  return { status: blockers.length ? 'blocked' : phase === 'before' ? 'ready_for_implementation' : 'review_ready', blockers,
+    ...(databaseDrift.length?{databaseDrift}:{}),
+    ...(!blockers.length&&databaseReconciliations.length?{databaseReconciliations}:{}),
+    ...(codeReview.length ? { codeReview } : {}), ...(semanticReviewPaths.size ? { semanticReviewPaths:[...semanticReviewPaths] } : {}) };
 }

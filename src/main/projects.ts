@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { rawPromises as fs } from './rawfs.js';
 import { readDurable, writeDurableNow } from './durable.js';
 import { getConfig, updateConfig } from './config.js';
-import { nativePathIdentity, resolvePath, uniqueRootName } from './sandbox.js';
+import { isContained, nativePathIdentity, resolvePath, uniqueRootName } from './sandbox.js';
 import { parseRemote, remoteIdentity, sftpFor } from './remote/ssh.js';
 import { SftpError, type SftpClient } from './remote/sftp.js';
 import type { RemoteFolder, Root } from '../shared/types.js';
@@ -14,7 +14,9 @@ import { moveChatGroup } from './chat-groups.js';
 import type { ChatGroupsState } from '../shared/chat-groups.js';
 import { logInfo, logWarn } from './logger.js';
 import { isListedChatgptProject } from './chatgpt-project-catalog.js';
-import { CHATGPT_PROJECT_ID, MAX_RELATED_FOLDERS, PROJECT_COLORS, type ChatgptProjectLink, type LocalProject, type ProjectColor, type RelatedFolderView } from '../shared/projects.js';
+import { CHATGPT_PROJECT_ID, ENGINEERING_WORKFLOW_MODES, MAX_RELATED_FOLDERS, PROJECT_COLORS, type ChatgptProjectLink, type EngineeringWorkflowMode, type LocalProject, type ProjectColor, type ProjectEngineeringWorkflowView, type RelatedFolderView } from '../shared/projects.js';
+import { detectMappedLinkqWorkspace, isMappedLinkqPath } from '../cos-erp-db/engineering/profiles/linkq.js';
+import type { LinkqEngineeringRootView, LinkqEngineeringRootsView } from '../shared/projects.js';
 
 const at = z.number().finite().nonnegative();
 const requestId = z.string().uuid();
@@ -30,6 +32,7 @@ const projectSchema = z.object({
   id: z.string().uuid(), name: z.string().min(1).max(160), path: z.string().min(1).max(32768),
   color: z.enum(PROJECT_COLORS).optional(),
   createdAt: z.number().finite().nonnegative(), ungrouped: z.boolean().optional(), secretsShieldOff: z.boolean().optional(),
+  engineeringWorkflowMode: z.enum(ENGINEERING_WORKFLOW_MODES).optional().catch(undefined),
   chatgpt: chatgptSchema.optional(),
   remote: z.object({ host: z.string().min(1).max(255), port: z.number().int().min(1).max(65535).optional(), path: z.string().min(1).max(4096) }).optional(),
   // A damaged list is read as none rather than failing the whole catalog (#1689).
@@ -276,6 +279,196 @@ async function resolveProject(project: LocalProject): Promise<{ virtual: string;
   const resolved = await resolvePath(getConfig().roots, project.path);
   if (!samePath(resolved.real, project.path) || !(await fs.stat(resolved.real)).isDirectory()) throw new Error('Project folder changed or is unavailable');
   return { virtual: resolved.virtual, real: resolved.real };
+}
+
+async function projectEngineeringWorkflowView(project: LocalProject): Promise<ProjectEngineeringWorkflowView> {
+  const folder = project.remote ? null : await resolveProject(project).catch(() => null);
+  const mode = await resolveProjectEngineeringWorkflow(project.id);
+  return {
+    id: project.id,
+    name: project.name,
+    mode,
+    mappedSourceAdmission: folder !== null && isMappedLinkqPath(folder.real) && mode === 'guided',
+    available: folder !== null
+  };
+}
+
+export async function listProjectEngineeringWorkflows(): Promise<ProjectEngineeringWorkflowView[]> {
+  return Promise.all((await listProjects()).map(projectEngineeringWorkflowView));
+}
+
+/** Save a workflow preference, independently of workspace permissions. */
+export function setProjectEngineeringWorkflow(projectId: string, mode: EngineeringWorkflowMode): Promise<ProjectEngineeringWorkflowView> {
+  const operation = mutations.then(async () => {
+    z.string().uuid().parse(projectId);
+    const normalized = z.enum(ENGINEERING_WORKFLOW_MODES).parse(mode);
+    const projects = await listProjects();
+    const project = projects.find(row => row.id === projectId);
+    if (!project) throw new Error('Project not found');
+    const saved = normalized === 'guided' ? undefined : normalized;
+    if (project.engineeringWorkflowMode === saved) return projectEngineeringWorkflowView(project);
+    const { engineeringWorkflowMode: _, ...without } = project;
+    const updated: LocalProject = saved ? { ...without, engineeringWorkflowMode: saved } : without;
+    try {
+      await writeDurableNow('projects', projects.map(row => row.id === projectId ? updated : row));
+    } catch (error) {
+      await writeDurableNow('projects', projects).catch(() => undefined);
+      throw error;
+    }
+    return projectEngineeringWorkflowView(updated);
+  });
+  mutations = operation.catch(() => undefined);
+  return operation;
+}
+
+const linkqWorkflowState = 'linkq-engineering-workflows';
+const linkqWorkflowSchema = z.array(z.object({
+  path: z.string().min(1).max(32768).refine(value => path.isAbsolute(value)), mode: z.enum(ENGINEERING_WORKFLOW_MODES)
+}).strict()).max(500);
+async function readLinkqWorkflowSettings() {
+  return linkqWorkflowSchema.parse(await readDurable<unknown>(linkqWorkflowState, { strict: true }) ?? []);
+}
+
+async function verifiedLocalDirectory(input: string): Promise<string | null> {
+  try {
+    const resolved = await resolvePath(getConfig().roots, input);
+    return !resolved.root.remote && (await fs.stat(resolved.real)).isDirectory() ? resolved.real : null;
+  } catch { return null; }
+}
+
+async function verifiedLinkqRoot(input: string): Promise<string | null> {
+  const real = await verifiedLocalDirectory(input);
+  return real && await detectMappedLinkqWorkspace(real) ? real : null;
+}
+
+/** Inventory is bounded and read-only, and never adds folders to the approved roots or Projects. */
+export async function listLinkqEngineeringRoots(): Promise<LinkqEngineeringRootsView> {
+  const saved = await readLinkqWorkflowSettings();
+  const projects = await listProjects().catch(() => []);
+  const workflows = await linkqSourceWorkflows(projects, saved);
+  const found = new Map<string, LinkqEngineeringRootView>();
+  const add = (real: string, available: boolean) => {
+    const key = nativePathIdentity(real);
+    const mode = sourceWorkflowAt(workflows, real)?.mode ?? 'guided';
+    found.set(key, { path: real, name: path.basename(real), mode, available });
+  };
+  // Keep explicitly saved choices visible even after a root is removed; they confer no access.
+  for (const row of saved) {
+    const real = await verifiedLinkqRoot(row.path);
+    add(row.path, real !== null && samePath(real, row.path));
+  }
+  for (const project of projects) {
+    if (project.remote || !isMappedLinkqPath(project.path)) continue;
+    const real = await verifiedLinkqRoot(project.path);
+    if (real) add(real, true);
+  }
+  const queue: { folder: string; depth: number }[] = [];
+  for (const root of getConfig().roots) {
+    if (root.remote) continue;
+    const isMapping = path.basename(root.path).toLowerCase() === 'source-control-mapping' || isMappedLinkqPath(root.path);
+    const candidate = await verifiedLocalDirectory(isMapping ? root.path : path.join(root.path, 'Source-Control-Mapping'));
+    if (candidate) queue.push({ folder: candidate, depth: 0 });
+  }
+  const visited = new Set<string>();
+  let scanLimited = false;
+  for (const { folder, depth } of queue) {
+    const key = nativePathIdentity(folder);
+    if (visited.has(key)) continue;
+    if (visited.size >= 400) { scanLimited = true; break; }
+    visited.add(key);
+    const real = await verifiedLocalDirectory(folder);
+    if (!real || !samePath(real, folder)) continue;
+    const entries = await fs.readdir(real, { withFileTypes: true }).catch(() => []);
+    // A solution root is a useful project boundary; do not inventory every module underneath it.
+    if (entries.some(entry => entry.isFile() && /\.slnx?$/i.test(entry.name)) && await detectMappedLinkqWorkspace(real)) {
+      add(real, true);
+      continue;
+    }
+    if (depth >= 6) { scanLimited = true; continue; }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.isSymbolicLink() || /^(?:\.|_|bin$|obj$|packages$|node_modules$|deploy|backup|dist$|out$)/i.test(entry.name)) continue;
+      if (queue.length >= 800) { scanLimited = true; break; }
+      queue.push({ folder: path.join(real, entry.name), depth: depth + 1 });
+    }
+  }
+  return { roots: [...found.values()].sort((a, b) => a.path.localeCompare(b.path)), scanLimited };
+}
+
+/** Saved by canonical source directory, independently of sidebar projects. */
+export function setLinkqEngineeringRootWorkflow(input: string, mode?: EngineeringWorkflowMode): Promise<LinkqEngineeringRootView> {
+  const operation = mutations.then(async () => {
+    const real = await verifiedLinkqRoot(input);
+    if (!real) throw new Error('Select an approved local LinkQ source root');
+    const saved = await readLinkqWorkflowSettings();
+    const existing = saved.find(row => samePath(row.path, real));
+    const normalized = mode === undefined ? existing?.mode ?? await resolveProjectEngineeringWorkflow(null, real) : z.enum(ENGINEERING_WORKFLOW_MODES).parse(mode);
+    const next = [...saved.filter(row => !samePath(row.path, real)), { path: real, mode: normalized }];
+    linkqWorkflowSchema.parse(next);
+    try { await writeDurableNow(linkqWorkflowState, next); }
+    catch (error) {
+      await writeDurableNow(linkqWorkflowState, saved).catch(() => undefined);
+      throw error;
+    }
+    return { path: real, name: path.basename(real), mode: normalized, available: true };
+  });
+  mutations = operation.catch(() => undefined);
+  return operation;
+}
+
+type LinkqSourceWorkflow = { path: string; mode: EngineeringWorkflowMode };
+
+async function linkqSourceWorkflows(projects: LocalProject[], saved?: LinkqSourceWorkflow[]): Promise<LinkqSourceWorkflow[]> {
+  const byPath = new Map<string, LinkqSourceWorkflow>();
+  for (const project of projects) {
+    if (!project.remote && isMappedLinkqPath(project.path)) {
+      byPath.set(nativePathIdentity(project.path), { path: project.path, mode: project.engineeringWorkflowMode ?? 'guided' });
+    }
+  }
+  for (const root of saved ?? await readLinkqWorkflowSettings()) byPath.set(nativePathIdentity(root.path), root);
+  return [...byPath.values()].sort((a, b) => b.path.length - a.path.length);
+}
+
+function sourceWorkflowAt(workflows: LinkqSourceWorkflow[], real: string): LinkqSourceWorkflow | undefined {
+  return workflows.find(root => isContained(root.path, real));
+}
+
+/** Resolve from the verified target, never an inferred cwd or a donor workspace. */
+export async function resolveProjectEngineeringWorkflow(projectId: string | null, explicitWorkspaceReal?: string): Promise<EngineeringWorkflowMode> {
+  try {
+    const projects = await listProjects();
+    const bound = projects.find(row => row.id === projectId);
+    if (bound && explicitWorkspaceReal && !samePath(bound.path, explicitWorkspaceReal)) return 'guided';
+    const selected = explicitWorkspaceReal ?? (bound && !bound.remote ? bound.path : undefined);
+    if (selected && isMappedLinkqPath(selected)) {
+      const real = await verifiedLocalDirectory(selected);
+      if (!real || !samePath(real, selected)) return 'guided';
+      const root = sourceWorkflowAt(await linkqSourceWorkflows(projects), real);
+      if (root && samePath(root.path, real)) return root.mode;
+      return root && await isCurrentStandardRoot(root) ? 'standard' : 'guided';
+    }
+    if (bound) return bound.engineeringWorkflowMode ?? 'guided';
+  } catch { /* Unreadable settings cannot opt a root into Standard. */ }
+  return 'guided';
+}
+
+async function isCurrentStandardRoot(root: LinkqSourceWorkflow): Promise<boolean> {
+  if (root.mode !== 'standard') return false;
+  const real = await verifiedLocalDirectory(root.path);
+  return real !== null && samePath(real, root.path);
+}
+
+/** A whole patch gets the ordinary path only when each resolved endpoint has Standard selected. */
+export async function isStandardLinkqPatch(paths: readonly string[]): Promise<boolean> {
+  try {
+    const workflows = await linkqSourceWorkflows(await listProjects());
+    const roots = new Set(paths.map(real => sourceWorkflowAt(workflows, real)));
+    for (const root of roots) {
+      if (!root || !await isCurrentStandardRoot(root)) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 /** The approved folder on a server (#1469) that holds this virtual path, if it is on one. */
 export function serverRootOf(virtual: string): Root | undefined {

@@ -2,7 +2,7 @@ import path from 'node:path';
 import { readFileStream } from '../codex/filesystem.js';
 import { effectiveCapabilities, getConfig } from '../config.js';
 import { currentCoreInstructions } from '../mcp/instructions.js';
-import { getSessionProject, localProjectPath, projectWorkspace, relatedFolderContext, serverRootOf } from '../projects.js';
+import { getSessionProject, localProjectPath, projectWorkspace, relatedFolderContext, resolveProjectEngineeringWorkflow, serverRootOf } from '../projects.js';
 import { getSession } from './store.js';
 import { fsForRoot } from '../remote/project-fs.js';
 import { resolvePath } from '../sandbox.js';
@@ -11,13 +11,18 @@ import { selectedSkillInstructions, type SelectedSkill } from './skill-prompt.js
 import { listSkillLibrary } from '../skill-library.js';
 import type { RoutedSkillSelection } from '../../shared/skill-routing.js';
 import { detectMappedLinkqWorkspace } from '../../cos-erp-db/engineering/profiles/linkq.js';
-import { LINKQ_TASK_POLICY } from '../../cos-erp-db/engineering/profiles/linkq-policy.js';
+import { LINKQ_TASK_POLICY, LINKQ_CONTINUATION_POLICY, LINKQ_STANDARD_POLICY } from '../../cos-erp-db/engineering/profiles/linkq-policy.js';
+import { workerEngineeringTargetHint } from '../../cos-erp-db/engineering/lineage.js';
 
 type PromptScope = { sessionId?: string | null; projectId?: string | null; autoSkills?: readonly RoutedSkillSelection[];
   /** Verified broker-owned worker checkout; the selected project is only the source of instructions. */
   workingDirectory?: string;
   /** A sub-agent's opening: it reads its source project's instructions, never the project's related folders. */
   subAgent?: boolean;
+  /** Supplied only by the broker for this exact worker family. */
+  workerOwner?: { conversationId: string; setupProfileId: string | null };
+  /** Previous worker assignment is a routing hint only, not a project binding. */
+  previousWorkerTask?: string;
 };
 export type PromptLimits = { maxChars: number; maxBytes: number };
 type ProjectInstructions = { directory: string; text: string; truncated: boolean;
@@ -30,13 +35,61 @@ const cutNotice = '\n\n[Cut off because of the message limit. Read AGENTS.md you
 
 const promptFolder = (scope: PromptScope) => scope.sessionId ? getSessionProject(scope.sessionId)
   : scope.projectId ? projectWorkspace(scope.projectId) : Promise.resolve(null);
-async function mappedPolicy(folder: Awaited<ReturnType<typeof promptFolder>>): Promise<string> {
-  if (!folder || !effectiveCapabilities(getConfig()).read || serverRootOf(folder.virtual)) return '';
-  return await detectMappedLinkqWorkspace(folder.real) ? LINKQ_TASK_POLICY : '';
+const explicitLinkq = /\blinkq\s*(?:erp\s*)?(?:engineering\s*)?agent\b|[\\/]source-control-mapping[\\/]/i;
+const linkqTargetInstruction = 'Resolve the actual writable LinkQ target using engineering context projectRoot. Use the returned workflow mode and policy. If the direct tool schema is stale, use Core exec or context item JSON {"projectRoot":"absolute approved target"}.';
+async function mappedPolicy(folder: Awaited<ReturnType<typeof promptFolder>>, authored: string, scope: PromptScope = {}, continuation = false): Promise<string> {
+  if (!effectiveCapabilities(getConfig()).read) return '';
+  if (scope.subAgent) {
+    // A bound project takes precedence over a prime's old, unbound Engineering target.
+    // A broker-validated worktree is the operational root, not its source project.
+    let mapped = Boolean(folder && !serverRootOf(folder.virtual) && await detectMappedLinkqWorkspace(folder.real));
+    let target = scope.workingDirectory ?? (mapped ? folder?.virtual : undefined);
+    let targetReal = scope.workingDirectory ? undefined : mapped ? folder?.real : undefined;
+    if (!folder && scope.workerOwner && !scope.workingDirectory) {
+      const hint = workerEngineeringTargetHint(scope.workerOwner);
+      if (hint) {
+        try {
+          const resolved = await resolvePath(getConfig().roots, hint);
+          if (!resolved.root.remote && await detectMappedLinkqWorkspace(resolved.real)) {
+            mapped = true;
+            target = resolved.virtual;
+            targetReal = resolved.real;
+          }
+        } catch { /* a revoked or missing target cannot become worker authority */ }
+      }
+    }
+    if (mapped || explicitLinkq.test(authored) || (!folder && explicitLinkq.test(scope.previousWorkerTask ?? ''))) {
+      const root = target ? 'Verified project/worktree hint: ' + target + '. Confirm it matches the current assignment; never use a donor as target.' : 'Resolve the exact writable target from the current assignment; do not reuse a stale root.';
+      const refresh = 'LinkQ worker policy refresh: ' + root + ' For each new ERP assignment, independently call engineering context with the exact projectRoot and follow its current policy and prepareSchema. No nested delegation.';
+      if (!targetReal) return refresh;
+      const mode = await resolveProjectEngineeringWorkflow(null, targetReal);
+      return mode === 'standard' ? refresh + '\n\n' + LINKQ_STANDARD_POLICY
+        : refresh + ' In Guided, obtain your own contract_check(before) admission. Never borrow another worker permit.\n\n' + LINKQ_TASK_POLICY;
+    }
+    return '';
+  }
+  if (folder && !serverRootOf(folder.virtual) && await detectMappedLinkqWorkspace(folder.real)) {
+    const mode = await resolveProjectEngineeringWorkflow(null, folder.real);
+    return mode === 'standard' ? LINKQ_STANDARD_POLICY : continuation ? LINKQ_CONTINUATION_POLICY : LINKQ_TASK_POLICY;
+  }
+  // This is an instruction router, not project binding. The authored target/donor paths
+  // remain untrusted until Engineering resolves an approved exact owning project.
+  if (explicitLinkq.test(authored)) {
+    return 'Explicit LinkQ work: no selected mapped project was verified. ' + linkqTargetInstruction;
+  }
+  return '';
 }
 /** The related folders of this chat's project (#1689), read when the message is prepared, so never stale. */
 const scopeProject = async (scope: PromptScope): Promise<string | null> =>
   (scope.sessionId ? (await getSession(scope.sessionId))?.projectId : scope.projectId) ?? null;
+async function projectWorkflowGuidance(projectId: string | null): Promise<string> {
+  if (projectId === null) return '';
+  const mode = await resolveProjectEngineeringWorkflow(projectId);
+  const advice = mode === 'standard'
+    ? 'Use ordinary coding under the current workspace permissions. Engineering is available when useful.'
+    : 'Use the recommended guided Engineering workflow for substantial project work.';
+  return `Project engineering workflow mode: ${mode}. ${advice} Verify the live mode if the actual target differs from the selected project.`;
+}
 const relatedFolders = async (scope: PromptScope): Promise<string[]> => {
   const project = await scopeProject(scope);
   const related = await relatedFolderContext(project);
@@ -151,20 +204,22 @@ export function fitSessionPrompt(text: string, core: string, agents: ProjectInst
 /** Opening normal/worker messages only. Callers own first-message eligibility;
  * follow-ups, helpers, handoff requests and resumed bootstraps never call this. */
 export async function prepareSessionPrompt(text: string, scope: PromptScope = {}, budget = limits, authored = text): Promise<string> {
+  const projectId = await scopeProject(scope);
   const folder = await promptFolder(scope);
   const skillScope = { projectPath: localProjectPath(folder) };
   // Automatic routing has already frozen its decision from the app's published Skill catalog at
   // admission, so those Skills come from that catalog: only the selected body is read below. Every
   // other Skill the chat can use is still listed, exactly as without routing.
   const library = await listSkillLibrary(scope.autoSkills !== undefined ? { ...skillScope, managedFromCatalog: true } : skillScope);
-  const core = [await currentCoreInstructions(library), await mappedPolicy(folder)].filter(Boolean).join('\n\n');
+  const policy = await mappedPolicy(folder, authored, scope);
+  const core = [await currentCoreInstructions(library), policy || await projectWorkflowGuidance(projectId)].filter(Boolean).join('\n\n');
   const skills = await selectedSkillInstructions(authored, skillScope, library, scope.autoSkills);
   fitSessionPrompt(text, core, null, budget, [], scope.workingDirectory); // Only Core/task overflow is mandatory.
   const found = await projectInstructions(scope);
   // A worker, in its own worktree or not, keeps only its directory line: its source project's related
   // folders are the person's context for the project's chats, not a worker's (CodeRabbit on #2053).
   const agents = found && !scope.workingDirectory && !scope.subAgent ? { ...found, related: await relatedFolders(scope) } : found;
-  if ((await promptFolder(scope))?.real !== folder?.real) throw new Error('The selected project changed during Skill preparation');
+  if ((await promptFolder(scope))?.real !== folder?.real || await scopeProject(scope) !== projectId) throw new Error('The selected project changed during Skill preparation');
   return fitSessionPrompt(text, core, agents, budget, skills, scope.workingDirectory);
 }
 
@@ -174,10 +229,20 @@ export async function prepareSessionPrompt(text: string, scope: PromptScope = {}
  * project's folder line once, the same line a new chat there starts with.
  */
 export async function prepareSkillFollowup(text: string, authored: string, budget = limits, scope: PromptScope = {}, projectNote = false): Promise<string> {
+  const projectId = await scopeProject(scope);
   const folder = await promptFolder(scope);
   const skills = await selectedSkillInstructions(authored, { projectPath: localProjectPath(folder) }, undefined, scope.autoSkills);
-  const policy = await mappedPolicy(folder);
+  const instructions = await mappedPolicy(folder, authored, scope, true) || await projectWorkflowGuidance(projectId);
   const note = projectNote && folder ? { directory: folder.virtual, text: '', truncated: false, related: await relatedFolders(scope), relatedNote: true } : null;
-  if ((await promptFolder(scope))?.real !== folder?.real) throw new Error('The selected project changed during Skill preparation');
-  return skills.length || note || policy ? fitSessionPrompt(text, policy, note, budget, skills) : text;
+  if ((await promptFolder(scope))?.real !== folder?.real || await scopeProject(scope) !== projectId) throw new Error('The selected project changed during Skill preparation');
+  return skills.length || note || instructions ? fitSessionPrompt(text, instructions, note, budget, skills) : text;
+}
+
+/** Refresh project workflow guidance and current LinkQ policy on a worker wake, without repeating Core/AGENTS/skills. */
+export async function prepareWorkerPolicyFollowup(text: string, scope: PromptScope, budget = limits): Promise<string> {
+  const projectId = await scopeProject(scope);
+  const folder = await promptFolder(scope);
+  const policy = await mappedPolicy(folder, text, { ...scope, subAgent: true }) || await projectWorkflowGuidance(projectId);
+  if ((await promptFolder(scope))?.real !== folder?.real || await scopeProject(scope) !== projectId) throw new Error('The selected project changed during worker policy preparation');
+  return fitSessionPrompt(text, policy, null, budget, [], scope.workingDirectory);
 }

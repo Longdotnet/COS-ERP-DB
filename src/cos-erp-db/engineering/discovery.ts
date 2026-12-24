@@ -24,7 +24,7 @@ export function isLinkqGeneratedAnalogue(filename: string): boolean {
     || /(?:^|[\\/])(?:assemblyinfo|globalusings)\.cs$/i.test(filename);
 }
 
-type AnalogueSelection = { excludePaths?: readonly string[]; scopePath?: string };
+type AnalogueSelection = { excludePaths?: readonly string[]; scopePath?: string; kind?: 'implementation' | 'sql' };
 
 function implementationKey(candidate: { evidenceId: string; locator: unknown }): string {
   const locator = candidate.locator as { path?: unknown } | null;
@@ -89,6 +89,7 @@ export async function discoverEngineeringAnaloguesInScope(
   const candidateFilter = (hit: { locator: unknown }) => {
     if (!isImplementationCandidate(hit)) return false;
     const filename = (hit.locator as { path: string }).path;
+    if (selection.kind === 'sql' && path.extname(filename).toLowerCase() !== '.sql') return false;
     if (scoped && !normalize(filename).startsWith(scoped)) return false;
     if (excluded.has(linkqAnalogueKey(filename))) return false;
     if (linkq && (isLinkqGeneratedAnalogue(filename)

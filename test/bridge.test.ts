@@ -3713,6 +3713,12 @@ describe('automatic compaction', () => {
         expect(continuationForSession(sessionId)).toBeNull();
         expect((await getSession(sessionId))).toMatchObject({ conversationId: from, lastHandoffId: saved });
         expect(log.filter(message => message.includes(`${ticket.slice(0, 8)} for ${from} opened its new chat but it never reported back; the chat is released and keeps its saved summary`))).toHaveLength(1);
+        // The timeline says why the ticket ended, not only that it was cancelled (#2334).
+        await vi.waitFor(async () => {
+          const notes = (await readEvents(sessionId, { from: 0, limit: 1000 })).filter(event => event.kind === 'note' && event.continuation === ticket);
+          expect(notes.map(note => note.kind === 'note' ? note.message.text : '')).toEqual([
+            'Compact & Resume abandoned — the new chat opened but never reported back; this chat is released and keeps its saved summary']);
+        }, { timeout: 5_000 });
       } else {
         expect(continuationByToken(ticket)?.state).toBe('claimed');
       }
@@ -6648,6 +6654,44 @@ describe('delivering a bootstrap', () => {
     // A worker's events (its origin may not be recorded yet) never pick a project this way.
     const worker = await record('17440000-0000-4000-8000-000000000004', { chatgptProject, agent: 'worker-1' });
     expect((await getSession(worker.body.sessionId as string))?.projectId).toBeUndefined();
+  });
+
+  it('refreshes current LinkQ policy on actual worker bootstrap and subsequent wake redemption', async () => {
+    const fs = await import('node:fs/promises');
+    const path = await import('node:path');
+    const { addProject, assignSessionProject } = await import('../src/main/projects.js');
+    const sourcePath = path.join(dir, 'Source-Control-Mapping', 'WorkerPolicyFixture');
+    await fs.mkdir(sourcePath, { recursive: true });
+    await fs.writeFile(path.join(sourcePath, 'LinkQ.Modules.Test.csproj'), '<Project><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>');
+    await fs.writeFile(path.join(sourcePath, 'AGENTS.md'), 'WORKER_SOURCE_RULES');
+    await saveConfig({ ...suiteConfig, roots: [{ name: 'project', path: dir }] });
+    const primeConversationId = 'linkq-worker-refresh-prime';
+    const prime = await createSession({ title: 'LinkQ worker refresh', conversationId: primeConversationId });
+    await assignSessionProject(prime.id, (await addProject(sourcePath)).id);
+    await pair();
+    spawn({ workers: [{ task: 'READ_ONLY_FIRST_ASSIGNMENT' }], caller: { conversationId: primeConversationId } });
+    const bootstrap = await redeem();
+    expect(bootstrap.text).toContain('LinkQ worker policy refresh');
+    expect(bootstrap.text).toContain('Verified project/worktree hint: /project/Source-Control-Mapping/WorkerPolicyFixture');
+    expect(bootstrap.text).toContain('WORKER_SOURCE_RULES');
+    expect(userPromptText(bootstrap.text)).toContain('READ_ONLY_FIRST_ASSIGNMENT');
+    const conversationId = 'cafecafe-7654-4210-8edc-ba98765432a1';
+    const ack = await request('POST', '/commands/ack', { body: { id: bootstrap.id, status: 'sent', conversationId, agent: 'worker-1' } });
+    expect(ack.status).toBe(200);
+    finishAgent({ conversationId }, 'first assignment finished');
+    const runId = currentRunId(primeConversationId)!;
+    const next = stageMessages({ conversationId: primeConversationId }, [{ to: 'worker-1', text: 'READ_ONLY_NEXT_ASSIGNMENT' }]);
+    next.commit();
+    expect(next.waking).toEqual(['worker-1']);
+    expect(requestWorkerRevivals(next.waking, runId)).toBe(1);
+    const revival = pendingCommands().find(row => row.what === `revive:${runId}:worker-1`)!;
+    expect(revival).toBeDefined();
+    const claimed = await request('POST', '/commands/redeem', { body: { id: revival.id, client: 'tab-linkq-wake', conversationId } });
+    expect(claimed.status).toBe(200);
+    expect(claimed.body.command.text).toContain('LinkQ worker policy refresh');
+    expect(claimed.body.command.text).toContain('User-facing Markdown handoff');
+    expect(claimed.body.command.text).not.toContain('WORKER_SOURCE_RULES');
+    expect(userPromptText(claimed.body.command.text)).toContain('READ_ONLY_NEXT_ASSIGNMENT');
   });
 
   it('redeems a restored broker-owned worktree as the worker cwd, preserves source instructions and rejects a lost lease', async () => {
