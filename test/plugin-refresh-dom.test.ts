@@ -129,10 +129,11 @@ it('keeps the upstream Core/Desktop guards for pre-fork connector names', async 
     expect(await api.pluginRefreshView(connector)).toBeNull();
   }
 });
-it('retains the fork own-connector budget while the upstream declared surfaces stay inside their stricter bounds', async () => {
+it('retains the fork own-connector budget with bounded merged tool declarations', async () => {
   const { SURFACES } = await import('../src/main/mcp/surfaces.js');
   const { OWN_CONNECTOR_MAX_TOOLS } = await import('../src/main/plugin-refresh.js');
-  expect(SURFACES.core.tools.length).toBeLessThanOrEqual(17);
+  // Upstream declares 14 Core tools; COS adds database, knowledge, engineering and runtime_debug (4).
+  expect(SURFACES.core.tools.length).toBeLessThanOrEqual(18);
   expect(SURFACES.desktop.tools.length).toBeLessThanOrEqual(33);
   expect(OWN_CONNECTOR_MAX_TOOLS).toBe(64);
   const { api, props } = page();
