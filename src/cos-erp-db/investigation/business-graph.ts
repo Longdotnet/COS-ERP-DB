@@ -57,7 +57,7 @@ export async function expandBusinessGraph(input: {
   term: string; depth: number; query: Query; specs: readonly Spec[];
   catalog: Map<string, Map<string, string>>; tableNames: Map<string, string>;
   matches: Array<{ table: string; rows: Row[]; truncated: boolean }>;
-  objects: Row[]; sourceRoot?: string;
+  objects: Row[]; sourceRoot?: string; signal?: AbortSignal;
 }) {
   const { term, depth, query, specs, catalog, tableNames } = input;
   const nodes = new Map<string, Node>();
@@ -237,7 +237,7 @@ export async function expandBusinessGraph(input: {
   if (input.sourceRoot) {
     const procedures = [...sqlObjects.values()].filter(row => field(row,'Type').includes('PROCEDURE')).map(row => field(row,'Name'));
     if (procedures.length) {
-      const source = await traceApplicationObjectTerms(input.sourceRoot, { procedures });
+      const source = await traceApplicationObjectTerms(input.sourceRoot, { procedures }, { signal: input.signal });
       truncated ||= source.truncated || source.matches.length > 30;
       for (const item of source.matches.slice(0, 30)) {
         const id = 'source:' + item.path + ':' + item.line;

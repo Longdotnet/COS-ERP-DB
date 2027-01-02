@@ -16,6 +16,10 @@ function round(value: number): number {
   return Math.round(value * 100) / 100;
 }
 
+function difference(current: number | null, baseline: number | null): number | null {
+  return current === null || baseline === null ? null : round(current - baseline);
+}
+
 function tableKey(table: Pick<DatabaseGrowthTableSummary, 'schema' | 'name'>): string {
   return `${table.schema}\u0000${table.name}`;
 }
@@ -95,7 +99,9 @@ function isTableDifference(delta: DatabaseGrowthTableDelta): boolean {
   return delta.state !== 'matched'
     || Math.abs(delta.reservedDeltaMb) >= 0.005
     || Math.abs(delta.usedDeltaMb) >= 0.005
-    || Math.abs(delta.rowDelta) >= 0.5;
+    || Math.abs(delta.rowDelta) >= 0.5
+    || Math.abs(delta.dataDeltaMb) >= 0.005
+    || Math.abs(delta.indexDeltaMb) >= 0.005;
 }
 
 function isFileDifference(delta: DatabaseGrowthFileDelta): boolean {
@@ -143,18 +149,19 @@ export function compareDatabaseGrowthCaptures(
 ): DatabaseGrowthComparisonResult {
   const beforeTables = new Map(baseline.tables.map(table => [tableKey(table), table]));
   const afterTables = new Map(current.tables.map(table => [tableKey(table), table]));
+  const tableCoverageComplete = !baseline.tablesTruncated && !current.tablesTruncated
+    && baseline.summary.tableCount === baseline.tables.length && current.summary.tableCount === current.tables.length;
   const tableKeys = new Set([...beforeTables.keys(), ...afterTables.keys()]);
-  const allTableDeltas = [...tableKeys]
-    .map(key => tableDelta(beforeTables.get(key), afterTables.get(key)))
-    .filter(isTableDifference);
-  const addedTableCount = allTableDeltas.filter(delta => delta.state === 'added').length;
-  const removedTableCount = allTableDeltas.filter(delta => delta.state === 'removed').length;
+  const comparableKeys = [...tableKeys].filter(key => tableCoverageComplete || (beforeTables.has(key) && afterTables.has(key)));
+  const allTableDeltas = comparableKeys.map(key => tableDelta(beforeTables.get(key), afterTables.get(key))).filter(isTableDifference);
+  const addedTableCount = tableCoverageComplete ? allTableDeltas.filter(delta => delta.state === 'added').length : null;
+  const removedTableCount = tableCoverageComplete ? allTableDeltas.filter(delta => delta.state === 'removed').length : null;
 
-  const tableUsedDeltaMb = round(allTableDeltas.reduce((sum, delta) => sum + delta.usedDeltaMb, 0));
-  const dataUsedDeltaMb = round(current.summary.dataUsedMb - baseline.summary.dataUsedMb);
-  const unattributedDataUsedDeltaMb = round(dataUsedDeltaMb - tableUsedDeltaMb);
-  const sameDirection = dataUsedDeltaMb === 0 || tableUsedDeltaMb === 0 || Math.sign(dataUsedDeltaMb) === Math.sign(tableUsedDeltaMb);
-  const attributionPercent = Math.abs(dataUsedDeltaMb) < 0.005
+  const tableUsedDeltaMb = tableCoverageComplete || comparableKeys.length ? round(allTableDeltas.reduce((sum, delta) => sum + delta.usedDeltaMb, 0)) : null;
+  const dataUsedDeltaMb = difference(current.summary.dataUsedMb, baseline.summary.dataUsedMb);
+  const unattributedDataUsedDeltaMb = tableCoverageComplete && dataUsedDeltaMb !== null && tableUsedDeltaMb !== null ? round(dataUsedDeltaMb - tableUsedDeltaMb) : null;
+  const sameDirection = dataUsedDeltaMb !== null && tableUsedDeltaMb !== null && (dataUsedDeltaMb === 0 || tableUsedDeltaMb === 0 || Math.sign(dataUsedDeltaMb) === Math.sign(tableUsedDeltaMb));
+  const attributionPercent = !tableCoverageComplete || dataUsedDeltaMb === null || tableUsedDeltaMb === null || Math.abs(dataUsedDeltaMb) < 0.005
     ? null
     : round(sameDirection ? Math.min(100, Math.abs(tableUsedDeltaMb) / Math.abs(dataUsedDeltaMb) * 100) : 0);
 
@@ -171,7 +178,9 @@ export function compareDatabaseGrowthCaptures(
   const beforeFiles = new Map(baseline.files.map(file => [fileKey(file), file]));
   const afterFiles = new Map(current.files.map(file => [fileKey(file), file]));
   const fileKeys = new Set([...beforeFiles.keys(), ...afterFiles.keys()]);
+  const fileCoverageComplete = baseline.files.length > 0 && current.files.length > 0;
   const fileDeltas = [...fileKeys]
+    .filter(key => fileCoverageComplete || (beforeFiles.has(key) && afterFiles.has(key)))
     .map(key => fileDelta(beforeFiles.get(key), afterFiles.get(key)))
     .filter(isFileDifference)
     .sort((left, right) => Math.abs(right.sizeDeltaMb) - Math.abs(left.sizeDeltaMb));
@@ -196,10 +205,11 @@ export function compareDatabaseGrowthCaptures(
   const limitations = [...new Set([
     ...baseline.limitations.map(item => `Baseline: ${item}`),
     ...current.limitations.map(item => `Current: ${item}`),
-    ...(baseline.tablesTruncated || current.tablesTruncated
-      ? ['Table attribution is incomplete because at least one capture reached the table capture limit.']
+    ...(!tableCoverageComplete
+      ? ['Table attribution is incomplete; only matched visible tables can be compared. Missing tables are not treated as added or removed.']
       : []),
-    ...(baseline.schemaTruncated || current.schemaTruncated
+    ...(!fileCoverageComplete ? ["File comparison is incomplete. Missing files are not treated as added or removed."] : []),
+    ...(baseline.schemaTruncated || current.schemaTruncated || !tableCoverageComplete
       ? ['Column/index drift is incomplete because at least one source lacks a complete schema fingerprint capture.']
       : ['Column/index drift uses compact SQL Server metadata fingerprints and is not a full DDL equivalence check.'])
   ])];
@@ -214,7 +224,7 @@ export function compareDatabaseGrowthCaptures(
       ...(metadata.baselineAsOf ? { asOf: metadata.baselineAsOf } : {}),
       source: metadata.baselineSource ?? 'live',
       ...(metadata.baselineSnapshotId ? { snapshotId: metadata.baselineSnapshotId } : {}),
-      tablesTruncated: baseline.tablesTruncated,
+      tablesTruncated: baseline.tablesTruncated || baseline.summary.tableCount !== baseline.tables.length,
       schemaTruncated: baseline.schemaTruncated
     },
     current: {
@@ -223,7 +233,7 @@ export function compareDatabaseGrowthCaptures(
       capturedAt: current.capturedAt,
       source: metadata.currentSource ?? 'live',
       ...(metadata.currentSnapshotId ? { snapshotId: metadata.currentSnapshotId } : {}),
-      tablesTruncated: current.tablesTruncated,
+      tablesTruncated: current.tablesTruncated || current.summary.tableCount !== current.tables.length,
       schemaTruncated: current.schemaTruncated
     },
     summary: {
@@ -231,14 +241,14 @@ export function compareDatabaseGrowthCaptures(
       dataAllocatedDeltaMb: round(current.summary.dataMb - baseline.summary.dataMb),
       dataUsedDeltaMb,
       logAllocatedDeltaMb: round(current.summary.logMb - baseline.summary.logMb),
-      logUsedDeltaMb: round(current.summary.logUsedMb - baseline.summary.logUsedMb),
+      logUsedDeltaMb: difference(current.summary.logUsedMb, baseline.summary.logUsedMb),
       tableUsedDeltaMb,
       unattributedDataUsedDeltaMb,
       attributionPercent,
-      tableCountDelta: current.summary.tableCount - baseline.summary.tableCount,
+      tableCountDelta: difference(current.summary.tableCount, baseline.summary.tableCount),
       addedTableCount,
       removedTableCount,
-      schemaChangedTableCount: allSchemaDeltas.length
+      schemaChangedTableCount: baseline.schemaTruncated || current.schemaTruncated || !tableCoverageComplete ? null : allSchemaDeltas.length
     },
     fileDeltas,
     tableDeltas: returned,

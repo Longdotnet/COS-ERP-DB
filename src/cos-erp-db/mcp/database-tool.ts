@@ -1,3 +1,4 @@
+import { runDatabaseOperation } from '../../main/database/operation.js';
 import { z } from 'zod';
 import { executeDatabaseAction, MAX_DATABASE_SQL_CHARS, type DatabaseActionInput, type DatabaseActionOutput } from '../../main/database/service.js';
 import { MAX_DATABASE_OBJECT_PAGE_SIZE, MAX_DATABASE_OBJECT_SEARCH_CHARS } from '../../main/database/metadata.js';
@@ -292,10 +293,11 @@ export function registerDatabaseTool(
     async (input, call) =>
       guard('database', async () => {
         try {
+          return await runDatabaseOperation({ signal: call?.signal }, async signal => {
           const connectionId = async (): Promise<string> => {
             if (input.connection) return input.connection;
-            const listed = call?.signal
-              ? await execute({ action: 'list_connections' }, { signal: call.signal })
+            const listed = signal
+              ? await execute({ action: 'list_connections' }, { signal: signal })
               : await execute({ action: 'list_connections' });
             if (listed.action !== 'list_connections') throw new Error('Unexpected database connection-list result');
             const selected = listed.defaultConnectionId
@@ -345,26 +347,26 @@ export function registerDatabaseTool(
             const result = await investigateBusinessObject({
               connection: input.connection!, search: input.search!, sourceRoot: input.sourceRoot,
               ...(input.action === 'business_graph' ? { graphDepth: input.depth ?? 3 } : {})
-            }, execute, call?.signal);
+            }, execute, signal);
             return structured({ action: input.action, ...result });
           }
           if (input.action === 'migration_preflight') {
-            return structured({ action: input.action, ...await migrationPreflight(input.migration!, execute, call?.signal) });
+            return structured({ action: input.action, ...await migrationPreflight(input.migration!, execute, signal) });
           }
           if (input.action === 'migration_audit') {
             if (!reg.ctx.caps.read) throw new Error('Migration audit requires file read permission.');
-            return structured({ action: input.action, ...await auditMigrationScript(input.scriptPath!, reg.ctx.roots, call?.signal) });
+            return structured({ action: input.action, ...await auditMigrationScript(input.scriptPath!, reg.ctx.roots, signal) });
           }
           if (input.action === 'result_compare') {
-            return structured({ action: input.action, ...await compareQueryResults(input.comparison!, execute, call?.signal) });
+            return structured({ action: input.action, ...await compareQueryResults(input.comparison!, execute, signal) });
           }
           if (input.action === 'object_verify') {
-            return structured({ action: input.action, ...await verifyDeployedObject(input.verification!, execute, call?.signal) });
+            return structured({ action: input.action, ...await verifyDeployedObject(input.verification!, execute, signal) });
           }
           if (input.action === 'business_compare') {
             const result = await compareBusinessObject({
               baselineConnection: input.baselineConnection!, connection: input.currentConnection!, search: input.search!
-            }, execute, call?.signal);
+            }, execute, signal);
             return structured({ action: 'business_compare', ...result });
           }
           if (input.action === 'column_profile') {
@@ -457,13 +459,14 @@ export function registerDatabaseTool(
             });
             return structured({ action: 'data_timeline', ...result } as unknown as Record<string, unknown>);
           }
-          const result = call?.signal
-            ? await execute(input as DatabaseActionInput, { signal: call.signal })
+          const result = signal
+            ? await execute(input as DatabaseActionInput, { signal: signal })
             : await execute(input as DatabaseActionInput);
           return {
             content: [{ type: 'text' as const, text: fallbackText(result) }],
             structuredContent: result as unknown as Record<string, unknown>
           };
+          });
         } catch (error) {
           return fail(`database failed: ${error instanceof Error ? error.message : String(error)}`);
         }

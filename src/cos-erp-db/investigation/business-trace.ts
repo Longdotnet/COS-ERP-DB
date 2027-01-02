@@ -1,3 +1,4 @@
+import {waitForDatabaseSignal} from '../../main/database/operation.js';
 import type { DatabaseActionInput, DatabaseActionOutput, DatabaseQueryOutput } from '../../main/database/service.js';
 import { traceApplicationObjectTerms } from './source-trace.js';
 import { expandBusinessGraph } from './business-graph.js';
@@ -27,6 +28,8 @@ const sqlName = (value: string) => /^[\p{L}\p{N}_$#]+(?:\.[\p{L}\p{N}_$#]+)?$/u.
 const MAX_METADATA_ROWS = 8;
 const MAX_OBJECTS = 20;
 const MAX_DEPENDENCIES = 60;
+const MAX_TRACE_QUERIES=48;
+const MAX_TRACE_TIME_MS=30_000;
 
 export async function investigateBusinessObject(
   request: { connection: string; search: string; sourceRoot?: string; graphDepth?: number },
@@ -48,23 +51,35 @@ export async function investigateBusinessObject(
   let connection = '';
   let truncated = false;
   const queries: Array<{ stage: string; sql: string }> = [];
-  async function query(stage: string, sql: string): Promise<DatabaseQueryOutput> {
-    signal?.throwIfAborted();
-    queries.push({ stage, sql });
-    const result = await execute({ action: 'query', connection: request.connection, sql }, signal ? { signal } : undefined);
+  const budget=AbortSignal.timeout(MAX_TRACE_TIME_MS);
+  const activeSignal=signal?AbortSignal.any([signal,budget]):budget;
+  let stage='metadata schema',completedQueries=0;
+  const available = new Map<string, Map<string, string>>();
+  const tableNames = new Map<string, string>();
+  const matches: Array<{ table: string; rows: Row[]; truncated: boolean }> = [];
+  const inspected: string[] = [],unavailable:string[]=[];
+  let objects:Row[]=[],dependencies:Row[]=[];
+  const lookupChecks:Array<{table:string;column:string;role:string;objectId?:number;status:string;evidence?:Row[]}>=[];
+  let source:Awaited<ReturnType<typeof traceApplicationObjectTerms>>|null=null;
+  let graph:Awaited<ReturnType<typeof expandBusinessGraph>>|undefined;
+  async function query(nextStage: string, sql: string): Promise<DatabaseQueryOutput> {
+    stage=nextStage;activeSignal.throwIfAborted();
+    if(queries.length>=MAX_TRACE_QUERIES)throw new Error('Trace query budget reached.');
+    queries.push({ stage:nextStage, sql });
+    const result = await waitForDatabaseSignal(execute({ action: 'query', connection: request.connection, sql }, { signal:activeSignal }), activeSignal);
     if (result.action !== 'query') throw new Error('Unexpected database query response.');
+    if(result.connection.trim().toLowerCase()!==request.connection.trim().toLowerCase())throw new Error('Database identity changed during investigation.');
     if (connection && (result.connection !== connection || result.database !== database)) {
       throw new Error('Database identity changed during investigation.');
     }
     database = result.database;
     connection = result.connection;
-    truncated ||= result.truncated;
+    truncated ||= result.truncated;completedQueries++;
     return result;
   }
 
+  try {
   const catalog = await query('metadata schema', `SELECT t.name AS TableName, c.name AS ColumnName FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id JOIN sys.columns c ON c.object_id=t.object_id WHERE s.name=N'dbo' AND UPPER(t.name) IN (${metadata.map(m => literal(m.table.toUpperCase())).join(',')}) AND UPPER(c.name) IN (${distinct(metadata.flatMap(m => [...m.keys, ...m.fields, ...m.links]).map(v => v.toUpperCase())).map(literal).join(',')}) ORDER BY t.name,c.column_id`);
-  const available = new Map<string, Map<string, string>>();
-  const tableNames = new Map<string, string>();
   for (const row of catalog.rows) {
     const table = text(row.TableName).toLowerCase();
     const column = text(row.ColumnName);
@@ -73,9 +88,6 @@ export async function investigateBusinessObject(
     available.get(table)!.set(column.toLowerCase(), column);
   }
   if (catalog.truncated) limitations.push('Metadata catalog was truncated; coverage is incomplete.');
-  const matches: Array<{ table: string; rows: Row[]; truncated: boolean }> = [];
-  const inspected: string[] = [];
-  const unavailable: string[] = [];
   const seeds = [term];
   const lookupFields: Array<{ table: string; column: string; role: string }> = [];
   for (const spec of metadata) {
@@ -85,10 +97,9 @@ export async function investigateBusinessObject(
     const keys = names(spec.keys);
     const fields = names([...spec.keys, ...spec.fields]);
     if (!keys.length) { unavailable.push(spec.table); continue; }
-    inspected.push(spec.table);
     const predicate = keys.map(k => `${ident(k)} = ${literal(term)}`).join(' OR ');
     const sql = `SELECT TOP (${MAX_METADATA_ROWS + 1}) ${fields.map(k => ident(k)).join(', ')} FROM dbo.${ident(tableNames.get(spec.table.toLowerCase())!)} WHERE ${predicate} ORDER BY ${keys.map(ident).join(', ')}`;
-    const result = await query(spec.table, sql);
+    const result = await query(spec.table, sql);inspected.push(spec.table);
     const rows = result.rows.slice(0, MAX_METADATA_ROWS);
     const clipped = result.truncated || result.rows.length > MAX_METADATA_ROWS;
     truncated ||= clipped;
@@ -117,14 +128,13 @@ export async function investigateBusinessObject(
   }
   const selected = names.slice(0, MAX_OBJECTS).map(literal).join(',');
   const objectsResult = selected ? await query('SQL objects', `SELECT TOP (${MAX_OBJECTS + 1}) o.object_id AS ObjectId, s.name AS [Schema], o.name AS Name, o.type_desc AS Type, o.modify_date AS ModifiedAt FROM sys.objects o JOIN sys.schemas s ON s.schema_id=o.schema_id WHERE o.is_ms_shipped=0 AND (o.name IN (${selected}) OR s.name+N'.'+o.name IN (${selected})) ORDER BY s.name,o.name`) : null;
-  const objects = objectsResult?.rows.slice(0, MAX_OBJECTS) ?? [];
+  objects = objectsResult?.rows.slice(0, MAX_OBJECTS) ?? [];
   truncated ||= (objectsResult?.rows.length ?? 0) > MAX_OBJECTS;
   const ids = objects.map(o => o.ObjectId).filter((v): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v > 0);
   const dependenciesResult = ids.length ? await query('SQL dependencies', `SELECT DISTINCT TOP (${MAX_DEPENDENCIES + 1}) OBJECT_SCHEMA_NAME(d.referencing_id) AS FromSchema, OBJECT_NAME(d.referencing_id) AS FromName, d.referenced_server_name AS ToServer, d.referenced_database_name AS ToDatabase, COALESCE(OBJECT_SCHEMA_NAME(d.referenced_id),d.referenced_schema_name) AS ToSchema, d.referenced_entity_name AS ToName, d.referenced_id AS ToObjectId, d.is_ambiguous AS Ambiguous FROM sys.sql_expression_dependencies d WHERE d.referencing_id IN (${ids.join(',')}) OR d.referenced_id IN (${ids.join(',')}) ORDER BY FromSchema,FromName,ToDatabase,ToSchema,ToName`) : null;
-  const dependencies = dependenciesResult?.rows.slice(0, MAX_DEPENDENCIES) ?? [];
+  dependencies = dependenciesResult?.rows.slice(0, MAX_DEPENDENCIES) ?? [];
   truncated ||= (dependenciesResult?.rows.length ?? 0) > MAX_DEPENDENCIES;
 
-  const lookupChecks = [];
   for (const field of lookupFields) {
     const candidates = objects.filter(o => text(o.Name).toLowerCase() === field.table.toLowerCase() || (text(o.Schema)+'.'+text(o.Name)).toLowerCase() === field.table.toLowerCase());
     const id = candidates.length === 1 ? candidates[0]?.ObjectId : null;
@@ -137,19 +147,25 @@ export async function investigateBusinessObject(
   }
 
   const procedures = objects.filter(o => text(o.Type).includes('PROCEDURE')).map(o => text(o.Name));
-  const source = request.sourceRoot && request.graphDepth === undefined && procedures.length ? await traceApplicationObjectTerms(request.sourceRoot, { procedures }) : null;
+  stage='source trace';source = request.sourceRoot && request.graphDepth === undefined && procedures.length ? await traceApplicationObjectTerms(request.sourceRoot, { procedures }, { signal:activeSignal }) : null;
   if (request.sourceRoot && request.graphDepth === undefined && !source) limitations.push('No verified procedure to trace in source.');
   if (source?.truncated || (source?.matches.length ?? 0) > 30) truncated = true;
   if (unavailable.length) limitations.push('Some LinkQ metadata tables or key columns are absent or not visible.');
-  const graph = request.graphDepth === undefined ? undefined : await expandBusinessGraph({
+  stage='business graph';graph = request.graphDepth === undefined ? undefined : await expandBusinessGraph({
     term, depth: request.graphDepth, query, specs: metadata, catalog: available, tableNames,
-    matches, objects, sourceRoot: request.sourceRoot
+    matches, objects, sourceRoot: request.sourceRoot, signal:activeSignal
   });
   if (graph?.truncated) truncated = true;
+  } catch(error) {
+    const message=error instanceof Error?error.message:String(error);
+    if(signal?.aborted||!connection||message.includes('identity changed')||message.includes('Unexpected database query response'))throw error;
+    truncated=true;
+    limitations.push(`Partial trace stopped at ${stage}; ${completedQueries} completed queries. ${budget.aborted?'Trace time budget reached.':message.slice(0,250)} Unchecked stages are not evidence of absence.`);
+  }
   return {
     connection, database, search: term, capturedAt: new Date().toISOString(), elapsedMs: Date.now() - started,
     metadata: matches, inspected, unavailable, objects, dependencies, lookupChecks,
     source: source ? { ...source, matches: source.matches.slice(0, 30), truncated: source.truncated || source.matches.length > 30 } : null,
-    evidenceQueries: queries, truncated, limitations, ...(graph ? { graph } : {})
+    evidenceQueries: queries, completedQueries, truncated, limitations, ...(graph ? { graph } : {})
   };
 }

@@ -42,7 +42,8 @@ function byId<T extends HTMLElement = HTMLElement>(id: string): T {
   return node as T;
 }
 
-function formatMb(value: number): string {
+function formatMb(value: number | null): string {
+  if (value === null) return t("Unavailable");
   if (value >= 1024) return `${(value / 1024).toFixed(value >= 10_240 ? 1 : 2)} GB`;
   if (value >= 100) return `${value.toFixed(0)} MB`;
   return `${value.toFixed(1)} MB`;
@@ -150,15 +151,25 @@ function oldestBaseline(): DatabaseGrowthSnapshot | undefined {
   return history?.snapshots.at(-1);
 }
 
-function signedSize(value: number): string {
+function signedSize(value: number | null): string {
+  if (value === null) return t("Unavailable");
   if (Math.abs(value) < 0.005) return '0 MB';
   return `${value > 0 ? '+' : '−'}${formatMb(Math.abs(value))}`;
 }
 
-function signedRows(value: number): string {
+function signedRows(value: number | null): string {
+  if (value === null) return t("Unavailable");
   const rounded = Math.round(value);
   if (rounded === 0) return '0';
   return `${rounded > 0 ? '+' : '−'}${Math.abs(rounded).toLocaleString('en-US')}`;
+}
+
+function deltaSize(current: number | null, baseline: number | null): number | null {
+  return current === null || baseline === null ? null : current - baseline;
+}
+
+function countLabel(value: number | null): string {
+  return value === null ? t("Unavailable") : value.toLocaleString("en-US");
 }
 
 function encodeCompareSource(source: DatabaseGrowthCompareSource): string {
@@ -274,13 +285,13 @@ function comparisonAiPrompt(result: DatabaseGrowthComparisonResult): string {
     `- data actually used: ${signedSize(result.summary.dataUsedDeltaMb)}`,
     `- log allocated: ${signedSize(result.summary.logAllocatedDeltaMb)}`,
     `- log currently used: ${signedSize(result.summary.logUsedDeltaMb)}`,
-    `- measured table-used delta: ${signedSize(result.summary.tableUsedDeltaMb)}`,
+    `- measured table-used delta (${result.baseline.tablesTruncated || result.current.tablesTruncated ? 'matched visible tables only' : 'complete captured tables'}): ${signedSize(result.summary.tableUsedDeltaMb)}`,
     `- unattributed data-used delta: ${signedSize(result.summary.unattributedDataUsedDeltaMb)}`,
     `- attribution coverage: ${result.summary.attributionPercent === null ? 'not applicable' : `${result.summary.attributionPercent.toFixed(1)}%`}`,
     `- user-table count delta: ${signedRows(result.summary.tableCountDelta)}`,
-    `- tables added: ${result.summary.addedTableCount}`,
-    `- tables removed: ${result.summary.removedTableCount}`,
-    `- matching tables with column/index drift: ${result.summary.schemaChangedTableCount}`,
+    `- tables added: ${countLabel(result.summary.addedTableCount)}`,
+    `- tables removed: ${countLabel(result.summary.removedTableCount)}`,
+    `- matching tables with column/index drift: ${countLabel(result.summary.schemaChangedTableCount)}`,
     '',
     `Largest object differences (${result.returnedTableDifferenceCount} shown of ${result.totalTableDifferenceCount}):`,
     tables || '- none',
@@ -323,19 +334,19 @@ function renderComparison(result: DatabaseGrowthComparisonResult): void {
     metric('Total allocation change', signedSize(result.summary.totalAllocatedDeltaMb), dateDetail),
     metric('Data allocation change', signedSize(result.summary.dataAllocatedDeltaMb), `${signedSize(result.summary.dataUsedDeltaMb)} actually used`, 'is-data'),
     metric('Log allocation change', signedSize(result.summary.logAllocatedDeltaMb), `${signedSize(result.summary.logUsedDeltaMb)} currently used`, 'is-log'),
-    metric('Measured attribution', result.summary.attributionPercent === null ? 'N/A' : `${result.summary.attributionPercent.toFixed(1)}%`, `${signedSize(result.summary.unattributedDataUsedDeltaMb)} data-used delta remains unattributed`)
+    metric('Measured attribution', result.summary.attributionPercent === null ? t("Unavailable") : `${result.summary.attributionPercent.toFixed(1)}%`, `${signedSize(result.summary.unattributedDataUsedDeltaMb)} data-used delta remains unattributed`)
   );
   summary.append(
     metrics,
     el('p', 'database-growth-baseline-note', () => t('Allocated file growth and actually used data are shown separately so preallocated free space is not mistaken for ERP row growth.')),
-    el('p', 'database-growth-baseline-note', `Tables: +${result.summary.addedTableCount.toLocaleString('en-US')} added · −${result.summary.removedTableCount.toLocaleString('en-US')} removed · ${result.summary.schemaChangedTableCount.toLocaleString('en-US')} matching table${result.summary.schemaChangedTableCount === 1 ? '' : 's'} changed columns or indexes.`),
+    el('p', 'database-growth-baseline-note', `Tables added: ${countLabel(result.summary.addedTableCount)} · removed: ${countLabel(result.summary.removedTableCount)} · schema/index changes: ${countLabel(result.summary.schemaChangedTableCount)}.`),
     resultActions
   );
 
   const objects = el('section', 'database-growth-panel database-growth-compare-objects');
   objects.append(sectionHead('Largest object changes', `${result.returnedTableDifferenceCount} of ${result.totalTableDifferenceCount}`));
   if (result.tableDeltas.length === 0) {
-    objects.append(el('p', 'database-growth-baseline-note', () => t('No table storage or row-count differences were measured in the captured table set.')));
+    objects.append(el('p', 'database-growth-baseline-note', () => t('No table differences were measured in the comparable captured set; missing tables are not assumed absent.')));
   } else {
     const table = document.createElement('table');
     table.className = 'database-growth-table';
@@ -385,7 +396,7 @@ function renderComparison(result: DatabaseGrowthComparisonResult): void {
   const files = el('section', 'database-growth-panel database-growth-compare-files');
   files.append(sectionHead('Database file changes'));
   if (result.fileDeltas.length === 0) {
-    files.append(el('p', 'database-growth-baseline-note', () => t('No database-file allocation differences were measured.')));
+    files.append(el('p', 'database-growth-baseline-note', () => t('No file differences were measured in the comparable set.')));
   } else {
     const list = document.createElement('table');
     list.className = 'database-growth-table';
@@ -414,7 +425,7 @@ function renderComparison(result: DatabaseGrowthComparisonResult): void {
   const schema = el('section', 'database-growth-panel database-growth-compare-schema');
   schema.append(sectionHead('Schema & index drift', `${result.returnedSchemaDifferenceCount} of ${result.totalSchemaDifferenceCount}`));
   if (result.schemaDeltas.length === 0) {
-    schema.append(el('p', 'database-growth-baseline-note', () => t('No column or index fingerprint differences were measured for tables present in both captured sources.')));
+    schema.append(el('p', 'database-growth-baseline-note', () => t('No column/index fingerprint differences were measured for comparable tables.')));
   } else {
     const table = document.createElement('table');
     table.className = 'database-growth-table';
@@ -654,8 +665,8 @@ function historyPanel(result: DatabaseGrowthDiagnosticsResult): HTMLElement {
   const grid = el('div', 'database-growth-history-grid');
   grid.append(
     metric('Total change', signedSize(result.summary.totalMb - baseline.summary.totalMb), `since ${baselineAt.toLocaleDateString()}`),
-    metric('Data change', signedSize(result.summary.dataMb - baseline.summary.dataMb), `${signedSize(result.summary.dataUsedMb - baseline.summary.dataUsedMb)} used`),
-    metric('Log change', signedSize(result.summary.logMb - baseline.summary.logMb), `${signedSize(result.summary.logUsedMb - baseline.summary.logUsedMb)} used`)
+    metric('Data change', signedSize(result.summary.dataMb - baseline.summary.dataMb), `${signedSize(deltaSize(result.summary.dataUsedMb, baseline.summary.dataUsedMb))} used`),
+    metric('Log change', signedSize(result.summary.logMb - baseline.summary.logMb), `${signedSize(deltaSize(result.summary.logUsedMb, baseline.summary.logUsedMb))} used`)
   );
   panel.append(grid);
 
@@ -701,10 +712,10 @@ function render(result: DatabaseGrowthDiagnosticsResult): void {
   const body = byId('databaseGrowthBody');
   const summary = el('div', 'database-growth-metrics');
   summary.append(
-    metric('Total allocated', formatMb(result.summary.totalMb), `${result.summary.tableCount} user tables`),
+    metric('Total allocated', formatMb(result.summary.totalMb), `${result.summary.tableCount ?? t("Unavailable")} user tables`),
     metric('Data files', formatMb(result.summary.dataMb), `${formatMb(result.summary.dataUsedMb)} used`, 'is-data'),
     metric('Transaction log', formatMb(result.summary.logMb), result.log.available ? `${formatMb(result.summary.logUsedMb)} used` : 'Usage details unavailable', 'is-log'),
-    metric('Log used', result.log.available ? `${result.summary.logUsedPercent.toFixed(1)}%` : 'Unavailable', result.log.stateAvailable ? result.log.reuseWait : 'Needs additional SQL metadata permission', result.log.available && result.summary.logUsedPercent >= 90 ? 'is-danger' : '')
+    metric('Log used', result.summary.logUsedPercent !== null ? `${result.summary.logUsedPercent.toFixed(1)}%` : 'Unavailable', result.log.stateAvailable ? result.log.reuseWait : 'Needs additional SQL metadata permission', result.summary.logUsedPercent !== null && result.summary.logUsedPercent >= 90 ? 'is-danger' : '')
   );
 
   const overview = el('section', 'database-growth-panel database-growth-overview');
@@ -728,7 +739,7 @@ function render(result: DatabaseGrowthDiagnosticsResult): void {
     ['Recovery model', result.log.stateAvailable ? result.log.recoveryModel : 'Unavailable'],
     ['Reuse wait', result.log.stateAvailable ? result.log.reuseWait : 'Unavailable'],
     ['Allocated', formatMb(result.log.totalMb)],
-    ['Used', result.log.available ? `${formatMb(result.log.usedMb)} · ${result.log.usedPercent.toFixed(1)}%` : 'Unavailable'],
+    ['Used', result.log.usedPercent !== null ? `${formatMb(result.log.usedMb)} · ${result.log.usedPercent.toFixed(1)}%` : 'Unavailable'],
     ['Free', result.log.available ? formatMb(result.log.freeMb) : 'Unavailable']
   ];
   if (result.log.sinceLastBackupMb !== null) entries.push(['Since last log backup', formatMb(result.log.sinceLastBackupMb)]);
@@ -796,7 +807,7 @@ function aiPrompt(result: DatabaseGrowthDiagnosticsResult): string {
   const historicalEvidence = baseline && baseline.capturedAt !== result.capturedAt
     ? [
         `Saved baseline: ${baseline.capturedAt}.`,
-        `Measured allocation changes since baseline: total ${signedSize(result.summary.totalMb - baseline.summary.totalMb)}, data ${signedSize(result.summary.dataMb - baseline.summary.dataMb)}, log ${signedSize(result.summary.logMb - baseline.summary.logMb)}, data-used ${signedSize(result.summary.dataUsedMb - baseline.summary.dataUsedMb)}.`
+        `Measured allocation changes since baseline: total ${signedSize(result.summary.totalMb - baseline.summary.totalMb)}, data ${signedSize(result.summary.dataMb - baseline.summary.dataMb)}, log ${signedSize(result.summary.logMb - baseline.summary.logMb)}, data-used ${signedSize(deltaSize(result.summary.dataUsedMb, baseline.summary.dataUsedMb))}.`
       ].join('\n')
     : 'No older saved baseline is available. Do not infer historical growth from the current snapshot.';
   return [
@@ -804,7 +815,7 @@ function aiPrompt(result: DatabaseGrowthDiagnosticsResult): string {
     'Use only the evidence below. Clearly separate measured evidence from hypotheses. Do not claim historical growth unless a dated baseline or older backup exists.',
     'Give: (1) what is happening in plain language, (2) likely causes ranked by confidence, (3) the next 3 checks/actions, and (4) what cannot yet be concluded.',
     '',
-    `Snapshot: total ${formatMb(result.summary.totalMb)}, data ${formatMb(result.summary.dataMb)} (${formatMb(result.summary.dataUsedMb)} used), log ${formatMb(result.summary.logMb)} (${result.log.available ? `${formatMb(result.log.usedMb)} / ${result.log.usedPercent.toFixed(1)}% used` : 'usage unavailable'}).`,
+    `Snapshot: total ${formatMb(result.summary.totalMb)}, data ${formatMb(result.summary.dataMb)} (${formatMb(result.summary.dataUsedMb)} used), log ${formatMb(result.summary.logMb)} (${result.log.usedPercent !== null ? `${formatMb(result.log.usedMb)} / ${result.log.usedPercent.toFixed(1)}% used` : 'usage unavailable'}).`,
     `Log state: recovery=${result.log.stateAvailable ? result.log.recoveryModel : 'unavailable'}, reuse_wait=${result.log.stateAvailable ? result.log.reuseWait : 'unavailable'}.`,
     '',
     'Ranked findings:',
@@ -981,6 +992,7 @@ function build(mount: HTMLElement): void {
   connection.addEventListener('change', () => {
     generation += 1;
     selectedConnection = connection.value;
+    window.dispatchEvent(new window.CustomEvent('cos:database-scope-changed',{detail:{connection:selectedConnection,source:'growth'}}));
     renderReady();
   });
   refresh.addEventListener('click', () => void load(true));
@@ -1092,4 +1104,9 @@ export function setDatabaseGrowthDashboardState(next: DatabaseSettingsState): vo
   }
   if (changed) generation += 1;
   renderReady();
+}
+
+export function setDatabaseGrowthDashboardConnection(id:string):void {
+  if(!root||!latestSettings?.settings.connections.some(p=>p.id===id)||selectedConnection===id)return;
+  generation+=1;selectedConnection=id;byId<HTMLSelectElement>('databaseGrowthConnection').value=id;renderReady();
 }

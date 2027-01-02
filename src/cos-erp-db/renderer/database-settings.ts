@@ -3,9 +3,11 @@ import type { DatabaseProfileDraft, DatabaseSettingsState } from '../../shared/d
 import { $, el, icon, run, toast } from '../../renderer/dom.js';
 import { ui } from '../../renderer/i18n.js';
 import { databaseLanguage, setDatabaseLanguage, t } from './i18n.js';
-import { initDatabaseExplorer, setDatabaseExplorerState } from './database-explorer.js';
-import { initDatabaseGrowthDashboard, setDatabaseGrowthDashboardState } from './database-growth-dashboard.js';
-import { initDatabaseInvestigator, setDatabaseInvestigatorState } from './database-investigator.js';
+import { initDatabaseExplorer, setDatabaseExplorerState, setDatabaseExplorerConnection } from './database-explorer.js';
+import { initDatabaseGrowthDashboard, setDatabaseGrowthDashboardState, setDatabaseGrowthDashboardConnection } from './database-growth-dashboard.js';
+import { initDatabaseInvestigator, setDatabaseInvestigatorState, setDatabaseInvestigatorConnection, setDatabaseInvestigatorVisible, openDatabaseInvestigatorTool } from './database-investigator.js';
+import { createDatabaseOverview, type OverviewTool } from './database-overview.js';
+import { createRegisteredServersImport } from './database-registered-import.js';
 import './database-workspace.css';
 
 const api = (window as Window & { api: AppApi }).api;
@@ -14,8 +16,15 @@ let state: DatabaseSettingsState | null = null;
 let editorId: string | null = null;
 let drafting = false;
 let dirty = false;
-type DatabaseWorkspaceView = 'investigate' | 'explore' | 'storage' | 'connections';
-let workspaceView: DatabaseWorkspaceView = 'investigate';
+type DatabaseWorkspaceView = 'overview' | 'investigate' | 'explore' | 'storage' | 'history' | 'connections';
+let workspaceView: DatabaseWorkspaceView = 'overview';
+let workspaceConnection = '';
+let scopeTestGeneration = 0;
+let scopeTestBusy = false;
+const scopeResults = new Map<string,{database:string;elapsedMs:number;ok:boolean;time:number;profileIdentity:string}>();
+function scopeIdentity(id:string):string{const profile=state?.settings.connections.find(p=>p.id===id);return profile?JSON.stringify(profile):'';}
+let overview: ReturnType<typeof createDatabaseOverview> | null = null;
+let registeredImport: ReturnType<typeof createRegisteredServersImport> | null = null;
 
 function input(id: string, type = 'text', placeholder = ''): HTMLInputElement {
   const node = document.createElement('input');
@@ -71,7 +80,9 @@ function workspaceNavButton(view: DatabaseWorkspaceView, text: string): HTMLButt
   const node = document.createElement('button');
   node.type = 'button';
   node.dataset.databaseView = view;
-  ui(node, 'textContent', () => t(text));
+  const navIcons: Record<string,string>={overview:'◈',explore:'⌕',investigate:'⊙',history:'◷',connections:'⚙'};
+  node.append(el('span','dbx-nav-icon',navIcons[view]??'•'),el('span','',()=>t(text)));
+  node.setAttribute('aria-current','false');
   node.addEventListener('click', () => showWorkspaceView(view));
   return node;
 }
@@ -85,13 +96,66 @@ function paintLanguageButtons(): void {
 function showWorkspaceView(view: DatabaseWorkspaceView): void {
   workspaceView = view;
   for (const node of document.querySelectorAll<HTMLElement>('[data-database-view]')) {
-    node.classList.toggle('is-active', node.dataset.databaseView === view);
+    const selected=node.dataset.databaseView===view||(view==='storage'&&node.dataset.databaseView==='overview');
+    node.classList.toggle('is-active',selected); node.setAttribute('aria-current',selected?'page':'false');
   }
   for (const node of document.querySelectorAll<HTMLElement>('[data-database-workspace-view]')) {
     node.hidden = node.dataset.databaseWorkspaceView !== view;
   }
+  setDatabaseInvestigatorVisible(view==='investigate');
+  if(view!=='connections')registeredImport?.cancel();
+  if(view==='overview'||view==='history')overview?.render();
 }
 
+function openOverviewTool(tool: OverviewTool): void {
+  if(tool==='explore'||tool==='storage'||tool==='connections'){showWorkspaceView(tool);return;}
+  showWorkspaceView('investigate');openDatabaseInvestigatorTool(tool);
+}
+function renderScope(): void {
+  const select=document.getElementById('databaseWorkspaceScope') as HTMLSelectElement|null;
+  if(!select)return; const profiles=state?.settings.connections??[];
+  const valid=profiles.some(p=>p.id===workspaceConnection);
+  if(!valid)workspaceConnection=state?.settings.defaultConnectionId??profiles[0]?.id??'';
+  select.replaceChildren();
+  if(!profiles.length){const opt=document.createElement('option');opt.value='';opt.textContent=t('No saved connections');select.append(opt);}
+  for(const p of profiles){const opt=document.createElement('option');opt.value=p.id;opt.textContent=p.name+' · '+p.database;select.append(opt);}
+  select.value=workspaceConnection;select.disabled=!profiles.length;
+  const profile=profiles.find(p=>p.id===workspaceConnection);
+  const scopeName=document.getElementById('databaseWorkspaceScopeName')!;
+  scopeName.textContent=profile?profile.database:t('No database selected');
+  scopeName.title=profile?.server??'';
+  const mode=document.getElementById('databaseWorkspaceScopeMode')!;
+  mode.textContent=!profile?t('No database selected'):profile.accessMode==='full-access'?t('Grid editing enabled'):t('Read-only');
+  mode.className='dbx-status '+(!profile?'unknown':profile.accessMode==='full-access'?'attention':'ok');
+  const status=document.getElementById('databaseWorkspaceScopeStatus')!;
+  const previousTest=scopeResults.get(workspaceConnection);const tested=previousTest?.profileIdentity===scopeIdentity(workspaceConnection)?previousTest:undefined;
+  status.className='dbx-status '+(tested?(tested.ok?'ok':'critical'):'unknown');
+  status.textContent=scopeTestBusy?t('Testing connection…'):tested?(tested.ok?t('Connected')+' · '+tested.elapsedMs+' ms':t('Connection test failed.')):t('Connection not verified');
+  status.title=tested?new Date(tested.time).toLocaleString():'';
+  const test=document.getElementById('databaseWorkspaceScopeTest') as HTMLButtonElement;test.disabled=!profile||scopeTestBusy;
+}
+function setWorkspaceScope(id:string, source?:string): void {
+  if(!state?.settings.connections.some(p=>p.id===id))return;
+  const changed=workspaceConnection!==id;
+  if(changed){scopeTestGeneration++;scopeTestBusy=false;}
+  workspaceConnection=id;
+  if(source!=='explorer')setDatabaseExplorerConnection(id);
+  if(source!=='growth')setDatabaseGrowthDashboardConnection(id);
+  if(source!=='investigator')setDatabaseInvestigatorConnection(id);
+  overview?.setScope({state,connection:id});renderScope();if(changed)document.getElementById('cosErpDbSettingsMount')?.scrollIntoView?.({block:'start'});
+}
+async function testWorkspaceScope():Promise<void>{
+  if(!workspaceConnection||scopeTestBusy)return;
+  const id=workspaceConnection, generation=++scopeTestGeneration, checkedIdentity=scopeIdentity(id);
+  scopeTestBusy=true;renderScope();
+  try{
+    const tested=await run(api.testDatabaseConnection(id));
+    if(generation!==scopeTestGeneration||workspaceConnection!==id||checkedIdentity!==scopeIdentity(id))return;
+    const profile=state?.settings.connections.find(p=>p.id===id);
+    const verified=!!tested&&tested.connection===id&&tested.database.toLowerCase()===profile?.database.toLowerCase();
+    scopeResults.set(id,{ok:verified,database:tested?.database??'',elapsedMs:tested?.elapsedMs??0,time:Date.now(),profileIdentity:checkedIdentity});
+  }finally{if(generation===scopeTestGeneration){scopeTestBusy=false;renderScope();if(state)renderProfileList(state,editorId,drafting);}}
+}
 function buildDatabaseSettings(): void {
   const mount = ensureDatabaseSurface();
   if (mount.childElementCount > 0) return;
@@ -102,8 +166,8 @@ function buildDatabaseSettings(): void {
   const workspaceHeader = el('section', 'database-workspace-header');
   const workspaceCopy = el('div');
   workspaceCopy.append(
-    el('h2', '', () => t('Database Workspace')),
-    el('p', '', () => t('Configure connections, investigate incidents, browse objects and inspect storage from one place.'))
+    el('h2', '', () => t('Database control center')),
+    el('p', '', () => t('Inspect, compare and trace evidence on your selected database.'))
   );
   const languageSwitch = el('div', 'database-language-switch');
   const english = document.createElement('button');
@@ -117,21 +181,30 @@ function buildDatabaseSettings(): void {
   for (const languageButton of [english, vietnamese]) {
     languageButton.addEventListener('click', () => {
       setDatabaseLanguage(languageButton.dataset.databaseLanguage === 'vi' ? 'vi' : 'en');
-      paintLanguageButtons();
+      paintLanguageButtons();renderScope();overview?.render();registeredImport?.render();
     });
   }
   languageSwitch.append(english, vietnamese);
   workspaceHeader.append(workspaceCopy, languageSwitch);
+  const scopeBar=el('div','dbx-scope-bar');
+  const scopeInfo=el('div','dbx-scope-info');
+  const scopeLabel=el('label','',()=>t('Current connection'));scopeLabel.setAttribute('for','databaseWorkspaceScope');
+  const scopeSelect=document.createElement('select');scopeSelect.id='databaseWorkspaceScope';scopeSelect.addEventListener('change',()=>setWorkspaceScope(scopeSelect.value));scopeInfo.append(scopeLabel,scopeSelect);
+  const scopeIdentity=el('div','dbx-scope-identity');const scopeName=el('strong');scopeName.id='databaseWorkspaceScopeName';const mode=el('span','dbx-status ok');mode.id='databaseWorkspaceScopeMode';const connectionStatus=el('span','dbx-status unknown');connectionStatus.id='databaseWorkspaceScopeStatus';scopeIdentity.append(scopeName,mode,connectionStatus);
+  const scopeTest=button('databaseWorkspaceScopeTest','Test Connection');scopeTest.addEventListener('click',()=>void testWorkspaceScope());scopeBar.append(scopeInfo,scopeIdentity,scopeTest);
 
   const workspaceNav = el('nav', 'database-workspace-nav');
   workspaceNav.setAttribute('aria-label', 'Database workspace');
   workspaceNav.append(
+    workspaceNavButton('overview', 'Overview'),
+    workspaceNavButton('explore', 'Find tables & columns'),
     workspaceNavButton('investigate', 'Investigate'),
-    workspaceNavButton('explore', 'Explore'),
-    workspaceNavButton('storage', 'Storage'),
+    workspaceNavButton('history', 'Check history'),
     workspaceNavButton('connections', 'Connections')
   );
 
+  const overviewView=el('div','database-workspace-view dbx-overview-view');overviewView.dataset.databaseWorkspaceView='overview';
+  const historyView=el('div','database-workspace-view dbx-history-view');historyView.dataset.databaseWorkspaceView='history';
   const investigatorView = el('div', 'database-workspace-view');
   investigatorView.dataset.databaseWorkspaceView = 'investigate';
   const investigatorMount = el('div', 'database-investigator-mount');
@@ -145,7 +218,7 @@ function buildDatabaseSettings(): void {
 
   const storageView = el('div', 'database-workspace-view');
   storageView.dataset.databaseWorkspaceView = 'storage';
-  storageView.append(growthMount);
+  const storageBack=button('databaseStorageBack','Back to overview');storageBack.addEventListener('click',()=>showWorkspaceView('overview'));storageView.append(storageBack,growthMount);
 
   const connectionsView = el('div', 'database-workspace-view database-connections-view');
   connectionsView.dataset.databaseWorkspaceView = 'connections';
@@ -250,13 +323,18 @@ function buildDatabaseSettings(): void {
     encryptRow, trustRow,
     defaultRow, status, actions
   );
-  connectionsView.append(row, profileList, editor);
-  pane.append(workspaceHeader, workspaceNav, investigatorView, explorerView, storageView, connectionsView);
+  const importMount=el('section','dbx-section dbx-import');
+  connectionsView.append(row, importMount, profileList, editor);
+  registeredImport=createRegisteredServersImport(importMount,api,databaseLanguage,()=>state,id=>{editorId=id;drafting=false;dirty=false;if(state)loadEditor(state);editor.scrollIntoView({block:'nearest'});},entry=>{editorId=null;drafting=true;dirty=false;if(state)loadEditor(state);setValue('databaseName',entry.name);setValue('databaseServer',entry.server);setValue('databaseNameValue',entry.database??'');setValue('databaseAuthentication','sql');setValue('databaseUser',entry.username??'');setValue('databasePort',entry.port===undefined?'':String(entry.port));setValue('databaseInstance',entry.instanceName??'');setValue('databaseAccessMode','read-only');$<HTMLInputElement>('databaseEncrypt').checked=entry.encrypt??true;$<HTMLInputElement>('databaseTrustServerCertificate').checked=false;$<HTMLInputElement>('databaseDefault').checked=false;dirty=true;$('databaseStatus').textContent='';editor.scrollIntoView({block:'nearest'});$<HTMLInputElement>(entry.database?'databasePassword':'databaseNameValue').focus();},(next,ids)=>{state=next;loadEditor(next);if(ids[0])setWorkspaceScope(ids[0]);});
+  const stickyScope=el('div','dbx-sticky-scope');stickyScope.append(scopeBar,workspaceNav);
+  pane.append(workspaceHeader, stickyScope, overviewView, investigatorView, explorerView, storageView, historyView, connectionsView);
   mount.append(pane);
   initDatabaseInvestigator(investigatorMount);
   initDatabaseGrowthDashboard(growthMount);
   initDatabaseExplorer(explorerMount);
-  paintLanguageButtons();
+  overview=createDatabaseOverview(overviewView,historyView,api,databaseLanguage,openOverviewTool);
+  overview.setScope({state,connection:workspaceConnection});
+  paintLanguageButtons();renderScope();
   showWorkspaceView(workspaceView);
 }
 
@@ -302,6 +380,7 @@ function renderProfileList(next: DatabaseSettingsState, selectedId: string | nul
     cards.push(card);
   }
 
+  const groups=new Map<string,HTMLDetailsElement>();
   for (const profile of next.settings.connections) {
     const card = document.createElement('button');
     const selected = !creating && profile.id === selectedId;
@@ -311,16 +390,17 @@ function renderProfileList(next: DatabaseSettingsState, selectedId: string | nul
     card.setAttribute('aria-pressed', String(selected));
     const copy = el('span', 'database-profile-copy');
     const meta = el('small');
-    meta.textContent = `${connectionEndpoint(profile)} · ${profile.database}`;
+    meta.textContent = profile.database;
     copy.append(el('strong', '', profile.name), meta);
     const badges = el('span', 'database-profile-badges');
     if (next.settings.defaultConnectionId === profile.id) badges.append(el('span', 'database-profile-badge is-default', () => t('Default')));
-    badges.append(el('span', `database-profile-badge ${profile.accessMode === 'full-access' ? 'is-full-access' : 'is-read-only'}`, () => t(profile.accessMode === 'full-access' ? 'Full access' : 'Read-only')));
-    if (next.passwordStored[profile.id]) badges.append(el('span', 'database-profile-badge is-password', () => t('Password saved')));
+    badges.append(el('span', `database-profile-badge ${profile.accessMode === 'full-access' ? 'is-full-access' : 'is-read-only'}`, () => profile.accessMode==='full-access'?(databaseLanguage()==='vi'?'Cho phép sửa dữ liệu':'Editing allowed'):t('Read-only')));
+    badges.append(el('span', 'database-profile-badge is-password', () => profile.authentication.type==='ssms'?(databaseLanguage()==='vi'?'Liên kết SSMS':'SSMS linked'):(databaseLanguage()==='vi'?(next.passwordStored[profile.id]?'Có thông tin đăng nhập':'Thiếu thông tin đăng nhập'):(next.passwordStored[profile.id]?'Credentials available':'Missing credentials'))));
+    const tested=scopeResults.get(profile.id);const verified=tested?.profileIdentity===JSON.stringify(profile)?tested:undefined;badges.append(el('span','database-profile-badge '+(verified?(verified.ok?'is-read-only':'is-full-access'):''),()=>verified?(verified.ok?(databaseLanguage()==='vi'?'Đã kiểm tra kết nối':'Connection tested'):(databaseLanguage()==='vi'?'Kết nối lỗi':'Connection failed')):(databaseLanguage()==='vi'?'Chưa kiểm tra kết nối':'Connection not tested')));
     card.append(copy, badges);
-    cards.push(card);
+    const auth=profile.authentication;const key=JSON.stringify([profile.server.toLowerCase(),profile.port??null,profile.instanceName?.toLowerCase()??null,auth.type,auth.user,auth.type==='ntlm'?auth.domain:null,auth.type==='ssms'?auth.reference.groupPath:null,auth.type==='ssms'?auth.reference.name:null,profile.encrypt,profile.trustServerCertificate]);let group=groups.get(key);if(!group){group=el('details','database-profile-group') as HTMLDetailsElement;group.open=true;const summary=el('summary');summary.append(el('strong','',connectionEndpoint(profile)),el('small','',(auth.type==='ssms'?auth.reference.name+' · SSMS':auth.user)+' · '+(databaseLanguage()==='vi'?'Database đã lưu':'Saved databases')));group.append(summary);groups.set(key,group);cards.push(group);}group.append(card);
   }
-
+  for(const group of groups.values()){const count=group.querySelectorAll('.database-profile-card').length;group.querySelector('summary')?.append(el('span','database-profile-badge',count+' DB'));}
   list.replaceChildren(...cards);
 }
 
@@ -328,6 +408,7 @@ function loadEditor(next: DatabaseSettingsState): void {
   setDatabaseInvestigatorState(next);
   setDatabaseGrowthDashboardState(next);
   setDatabaseExplorerState(next);
+  state=next;renderScope();if(workspaceConnection)setWorkspaceScope(workspaceConnection);else overview?.setScope({state,connection:''});
   const profiles = next.settings.connections;
   if (!drafting && (!editorId || !profiles.some(profile => profile.id === editorId))) {
     editorId = next.settings.defaultConnectionId ?? profiles[0]?.id ?? null;
@@ -354,22 +435,25 @@ function loadEditor(next: DatabaseSettingsState): void {
   accessModeHelp();
 
   const creating = drafting || !profile;
-  renderProfileList(next, editorId, creating);
+  renderProfileList(next, editorId, creating);registeredImport?.render();
   ui($('databaseEditorTitle'), 'textContent', () => creating ? t('New SQL Server connection') : profile!.name);
 
+  const native=profile?.authentication.type==='ssms';
+  const editor=$('databaseEditor');editor.classList.toggle('is-ssms-native',native);
+  for(const id of ['databaseServer','databaseNameValue','databaseAuthentication','databaseUser','databasePassword','databasePort','databaseInstance','databaseAccessMode','databaseEncrypt','databaseTrustServerCertificate'])$<HTMLInputElement>(id).disabled=native;
   const secure = next.secureStorage.available;
   const passwordStored = profile ? next.passwordStored[profile.id] === true : false;
   const password = $<HTMLInputElement>('databasePassword');
   ui(password, 'placeholder', () => passwordStored ? t('•••••••• stored') : t('Enter password'));
-  password.disabled = !secure;
-  ui($('databasePasswordState'), 'textContent', () => !secure
+  password.disabled = native||!secure;
+  ui($('databasePasswordState'), 'textContent', () => native?(databaseLanguage()==='vi'?'Liên kết trực tiếp với đăng ký SSMS. COS không lưu mật khẩu; sửa thông tin kết nối trong SSMS.':'Linked to the SSMS registration. COS stores no password; edit the registration in SSMS.'):!secure
     ? (next.secureStorage.detail ?? t('Secure credential storage is unavailable.'))
     : passwordStored
       ? t('A password is stored with secure OS credential storage. Type a new one to replace it.')
       : t('The password is stored only in secure OS credential storage and is never returned to ChatGPT.'));
-  $('databasePasswordState').classList.toggle('is-warn', !secure);
+  $('databasePasswordState').classList.toggle('is-warn', !native&&!secure);
   $<HTMLButtonElement>('databaseRemove').disabled = !profile;
-  $<HTMLButtonElement>('databaseTest').disabled = !secure;
+  $<HTMLButtonElement>('databaseTest').disabled = !native&&!secure;
 }
 
 function draft(): DatabaseProfileDraft | null {
@@ -411,12 +495,14 @@ function draft(): DatabaseProfileDraft | null {
 }
 
 async function saveEditor(showToast = true): Promise<string | null> {
-  const input = draft();
-  if (!input) return null;
-  const submittedPassword = $<HTMLInputElement>('databasePassword').value;
+  const native=state?.settings.connections.find(p=>p.id===editorId&&p.authentication.type==='ssms');
+  const input:DatabaseProfileDraft|null=native?{id:native.id,name:$<HTMLInputElement>('databaseName').value.trim(),server:native.server,database:native.database,port:native.port,instanceName:native.instanceName,accessMode:native.accessMode,encrypt:native.encrypt,trustServerCertificate:native.trustServerCertificate,authentication:native.authentication,makeDefault:$<HTMLInputElement>('databaseDefault').checked}:draft();
+  if (!input||!input.name) return null;
+  const submittedPassword = native?'':$<HTMLInputElement>('databasePassword').value;
   const saved = await run(api.saveDatabaseProfile(input, submittedPassword === '' ? undefined : submittedPassword));
   if (!saved) return null;
   editorId = saved.profileId;
+  
   drafting = false;
   dirty = false;
   state = saved.state;
@@ -458,14 +544,17 @@ function wire(): void {
   });
   $('databaseSave').addEventListener('click', () => void saveEditor(true));
   $('databaseTest').addEventListener('click', async () => {
-    const id = await saveEditor(false);
+    const native=state?.settings.connections.find(p=>p.id===editorId&&p.authentication.type==='ssms');
+    const id = native?.id??await saveEditor(false);
     if (!id) return;
     ui($('databaseStatus'), 'textContent', () => t('Testing connection…'));
     const tested = await run(api.testDatabaseConnection(id));
     if (!tested) {
+      scopeResults.set(id,{ok:false,database:'',elapsedMs:0,time:Date.now(),profileIdentity:scopeIdentity(id)});renderScope();
       ui($('databaseStatus'), 'textContent', () => t('Connection test failed.'));
       return;
     }
+    scopeResults.set(id,{ok:true,database:tested.database,elapsedMs:tested.elapsedMs,time:Date.now(),profileIdentity:scopeIdentity(id)});renderScope();
     ui($('databaseStatus'), 'textContent', () => t('Connected to {0} in {1} ms.', [tested.database, tested.elapsedMs]));
     toast(t('Database connection succeeded'));
   });
@@ -488,8 +577,9 @@ export function initDatabaseSettings(): void {
   window.addEventListener('cos:database-workspace-view', event => {
     const detail = event instanceof window.CustomEvent ? event.detail : null;
     const view = detail && typeof detail === 'object' && 'view' in detail ? (detail as { view?: unknown }).view : null;
-    if (view === 'investigate' || view === 'explore' || view === 'storage' || view === 'connections') showWorkspaceView(view);
+    if (view === 'overview' || view === 'history' || view === 'investigate' || view === 'explore' || view === 'storage' || view === 'connections') showWorkspaceView(view);
   });
+  window.addEventListener('cos:database-scope-changed',event=>{const d=event instanceof window.CustomEvent?event.detail:null;if(d&&typeof d.connection==='string')setWorkspaceScope(d.connection,d.source);});
   void run(api.getDatabaseState()).then(next => {
     if (!next) return;
     state = next;

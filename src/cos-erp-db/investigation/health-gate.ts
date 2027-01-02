@@ -1,5 +1,11 @@
 import type { SqlServerConnection } from '../../main/database/sqlserver.js';
-import { readSqlServerGrowthDiagnostics } from '../../main/database/growth-diagnostics.js';
+import {
+  GROWTH_DATA_CRITICAL_PERCENT,
+  GROWTH_DATA_WARNING_PERCENT,
+  GROWTH_LOG_CRITICAL_PERCENT,
+  GROWTH_LOG_WARNING_PERCENT,
+  readSqlServerGrowthDiagnostics
+} from '../../main/database/growth-diagnostics.js';
 import {
   readSqlServerDeadlocks,
   readSqlServerDiagnosticHistory,
@@ -143,16 +149,44 @@ export async function readDatabaseHealthGate(
 
   if (growth.status === 'fulfilled') {
     const value = growth.value;
-    const used = value.summary.logUsedPercent;
+    const used = value.log.available ? value.summary.logUsedPercent : null;
+    const reuseCritical = value.log.stateAvailable && ['LOG_BACKUP', 'ACTIVE_TRANSACTION'].includes(value.log.reuseWait);
+    const reuseAttention = value.log.stateAvailable && !['NOTHING', 'UNKNOWN', ''].includes(value.log.reuseWait);
+    const status = reuseCritical || (used !== null && used >= GROWTH_LOG_CRITICAL_PERCENT) ? 'critical'
+      : used === null || !value.log.stateAvailable ? 'unavailable'
+      : used >= GROWTH_LOG_WARNING_PERCENT || reuseAttention ? 'attention' : 'ok';
     checks.push({
       id: 'storage-log',
-      status: used >= 95 ? 'critical' : used >= 85 ? 'attention' : 'ok',
-      summary: used >= 95
-        ? 'Transaction log usage is critically high.'
-        : used >= 85
-          ? 'Transaction log usage is high.'
-          : 'Transaction log usage is below the health threshold.',
-      detail: 'logUsed=' + used.toFixed(1) + '%, recovery=' + value.log.recoveryModel + ', reuseWait=' + value.log.reuseWait
+      status,
+      summary: status === 'critical' ? 'Transaction log usage or reuse requires immediate attention.'
+        : status === 'unavailable' ? 'Transaction-log usage or reuse could not be fully measured.'
+        : status === 'attention' ? 'Transaction log usage or reuse needs review.'
+        : 'Measured transaction-log usage and reuse are below health thresholds.',
+      detail: 'logUsed=' + (used === null ? 'unavailable' : used.toFixed(1) + '%')
+        + ', recovery=' + (value.log.stateAvailable ? value.log.recoveryModel : 'unavailable')
+        + ', reuseWait=' + (value.log.stateAvailable ? value.log.reuseWait : 'unavailable')
+    });
+    const dataPercent = value.summary.dataUsedMb !== null && value.summary.dataMb > 0
+      ? value.summary.dataUsedMb / value.summary.dataMb * 100 : null;
+    const noGrowth = value.findings.some(finding => finding.id.startsWith('autogrowth-disabled:'));
+    const dataStatus = noGrowth || (dataPercent !== null && value.summary.dataMb >= 128 && dataPercent >= GROWTH_DATA_CRITICAL_PERCENT)
+      ? 'critical' : dataPercent === null ? 'unavailable'
+      : value.summary.dataMb >= 128 && dataPercent >= GROWTH_DATA_WARNING_PERCENT ? 'attention' : 'ok';
+    checks.push({
+      id: 'storage-data',
+      status: dataStatus,
+      summary: dataStatus === 'unavailable' ? 'Used data-file space could not be fully measured.'
+        : dataStatus === 'critical' ? 'Data-file space pressure requires attention.'
+        : dataStatus === 'attention' ? 'Data files have little free allocated space.'
+        : 'Measured data-file use is below the diagnostic threshold.',
+      detail: 'dataUsed=' + (dataPercent === null ? 'unavailable' : dataPercent.toFixed(1) + '%')
+        + '; allocated free space is not physical disk free space.'
+    });
+    checks.push({
+      id: 'storage-table-coverage',
+      status: value.tableStorageAvailable && value.summary.tableCount !== null ? 'ok' : 'unavailable',
+      summary: value.tableStorageAvailable && value.summary.tableCount !== null ? 'Bounded current table metadata was measured.' : 'Table storage coverage is unavailable.',
+      detail: 'visibleTables=' + (value.summary.tableCount ?? 'unavailable') + ', measuredLargest=' + value.largestTables.length
     });
     limitations.push(...value.limitations);
   } else {
@@ -161,6 +195,16 @@ export async function readDatabaseHealthGate(
       status: 'unavailable',
       summary: 'Storage/log health could not be read.',
       detail: settledError(growth)
+    }, {
+      id: 'storage-data',
+      status: 'unavailable',
+      summary: 'Data-file health could not be read.',
+      detail: 'Storage metadata is unavailable.'
+    }, {
+      id: 'storage-table-coverage',
+      status: 'unavailable',
+      summary: 'Table storage coverage is unavailable.',
+      detail: 'Storage metadata is unavailable.'
     });
     limitations.push('Storage/log health could not be captured.');
   }

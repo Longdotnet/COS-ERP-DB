@@ -62,9 +62,11 @@ function renderPreview(object?: DatabaseObjectSummary): void {
   preview.classList.remove('database-object-workspace', 'database-grid-host', 'is-loading');
   if (!object) {
     publishDatabaseWorkspaceContext(selectedConnection ? { connection: selectedConnection } : null);
-    preview.replaceChildren(
-      el('div', 'database-object-preview-empty', () => t('Select an object to inspect it.'))
-    );
+    const empty=el('div','database-object-preview-empty dbx-explorer-empty');
+    empty.append(el('strong','',()=>t('Find the object you need')),el('p','',()=>t('Search by table, view or procedure name, or expand a group on the left.')));
+    const focus=document.createElement('button');focus.type='button';focus.className='btn is-primary';focus.textContent=t('Search objects');focus.addEventListener('click',()=>($('databaseObjectSearch') as HTMLInputElement).focus());
+    const groupButton=document.createElement('button');groupButton.type='button';groupButton.className='btn';groupButton.textContent=t('Browse tables');groupButton.addEventListener('click',()=>{const search=$('databaseObjectSearch') as HTMLInputElement;search.value='';applySearchMode();const details=root?.querySelector<HTMLDetailsElement>('[data-object-type="table"]');if(details)details.open=true;});
+    const actions=el('div','dbx-actions');actions.append(focus,groupButton);empty.append(actions);preview.replaceChildren(empty);
     return;
   }
   openDatabaseObjectWorkspace(preview, selectedConnection, object, connectionProfile()?.accessMode ?? 'read-only');
@@ -268,6 +270,7 @@ function build(mount: HTMLElement): void {
 
   connection.addEventListener('change', () => {
     selectedConnection = connection.value;
+    window.dispatchEvent(new window.CustomEvent('cos:database-scope-changed',{detail:{connection:selectedConnection,source:'explorer'}}));
     publishDatabaseWorkspaceContext(selectedConnection ? { connection: selectedConnection } : null);
     resetPages();
     applySearchMode();
@@ -316,11 +319,19 @@ export function setDatabaseExplorerState(next: DatabaseSettingsState): void {
   }
 }
 
+export function setDatabaseExplorerConnection(id:string):void {
+  if(!root||!settings?.settings.connections.some(p=>p.id===id)||id===selectedConnection)return;
+  selectedConnection=id;
+  const select=$('databaseExplorerConnection') as HTMLSelectElement;select.value=id;
+  publishDatabaseWorkspaceContext({connection:id});resetPages();applySearchMode();
+}
+
 export function openDatabaseExplorerObject(connection: string, object: DatabaseObjectSummary): void {
   if (!root || !settings) return;
   const profile = settings.settings.connections.find(candidate => candidate.id === connection);
   if (!profile) return;
   selectedConnection = connection;
+  window.dispatchEvent(new window.CustomEvent('cos:database-scope-changed',{detail:{connection,source:'explorer'}}));
   const select = $('databaseExplorerConnection') as HTMLSelectElement;
   select.value = connection;
   resetPages();

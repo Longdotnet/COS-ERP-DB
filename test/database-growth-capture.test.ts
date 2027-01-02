@@ -89,7 +89,7 @@ describe('database growth capture', () => {
     const capture = await readSqlServerGrowthCapture(connection, {}, query);
     expect(capture.tables).toHaveLength(MAX_GROWTH_CAPTURE_TABLES);
     expect(capture.tablesTruncated).toBe(true);
-    expect(capture.schemaTruncated).toBe(false);
+    expect(capture.schemaTruncated).toBe(true);
     expect(capture.limitations.join(' ')).toMatch(/limited to 5,000/i);
   });
 
@@ -116,4 +116,24 @@ describe('database growth capture', () => {
     expect(capture.schemaTruncated).toBe(true);
     expect(capture.limitations.join(' ')).toMatch(/schema fingerprint.*unavailable/i);
   });
+  it('marks a failed full-table query incomplete even when top-table diagnostics were readable', async () => {
+    let calls = 0;
+    const query = vi.fn(async (_connection: SqlServerConnection, sql: string): Promise<SqlServerQueryResult> => {
+      if (sql.includes('FROM sys.database_files')) return result([{ logical_name: 'ERP', type_desc: 'ROWS', size_mb: 100, used_mb: 80, growth: 12800, is_percent_growth: false }]);
+      if (sql.includes('FROM sys.dm_db_log_space_usage')) return result([]);
+      if (sql.includes('FROM sys.databases')) return result([{ recovery_model_desc: 'SIMPLE', log_reuse_wait_desc: 'NOTHING' }]);
+      if (sql.includes('COUNT_BIG')) return result([{ table_count: 1 }]);
+      if (sql.includes('COS_GROWTH_SCHEMA_FINGERPRINTS')) return result([]);
+      if (sql.includes('FROM sys.dm_db_partition_stats')) {
+        if (++calls > 1) throw new Error('permission denied');
+        return result([{ object_id: 1, schema_name: 'dbo', table_name: 'History', row_count: 1, reserved_mb: 5, used_mb: 4, data_mb: 3, index_mb: 1 }]);
+      }
+      throw new Error('unexpected SQL');
+    });
+    const capture = await readSqlServerGrowthCapture(connection, {}, query);
+    expect(capture.tables).toEqual([]);
+    expect(capture.tablesTruncated).toBe(true);
+    expect(capture.measurementVersion).toBe(1);
+  });
+
 });

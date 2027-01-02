@@ -1,4 +1,5 @@
 import { expect, it, vi } from 'vitest';
+import { z } from 'zod';
 import { McpServer } from '@modelcontextprotocol/server';
 import { createRegistrar, type ToolResult } from '../src/main/mcp/kernel.js';
 import { registerDatabaseTool } from '../src/cos-erp-db/mcp/database-tool.js';
@@ -31,6 +32,10 @@ it('publishes a small credential-free database schema and returns structured que
   registerDatabaseTool(reg, execute);
   const schema = declaration.inputSchema;
   const json = JSON.stringify(schema);
+  const publishedSchema = JSON.stringify(z.toJSONSchema(schema, { target: 'draft-2020-12', io: 'input' }));
+  expect(publishedSchema).not.toContain('\\p{');
+  expect(schema.safeParse({ action: 'object_verify', verification: { connection: 'db', object: 'dbo.Bảng_1' } }).success).toBe(true);
+  expect(schema.safeParse({ action: 'object_verify', verification: { connection: 'db', object: 'dbo.bad;DROP' } }).success).toBe(false);
   expect(json).toContain('action');
   expect(json).toContain('connection');
   expect(json).toContain('sql');
@@ -76,7 +81,7 @@ it('publishes a small credential-free database schema and returns structured que
   expect(schema.safeParse({ action: 'object_verify', verification: { connection: 'db', object: 'dbo.v' } }).success).toBe(true);
 
   const result = await invoke({ action: 'query', connection: 'linkq-test', sql: 'SELECT TOP 10 * FROM dbo.L00ZONES' });
-  expect(execute).toHaveBeenCalledWith({ action: 'query', connection: 'linkq-test', sql: 'SELECT TOP 10 * FROM dbo.L00ZONES' });
+  expect(execute).toHaveBeenCalledWith({ action: 'query', connection: 'linkq-test', sql: 'SELECT TOP 10 * FROM dbo.L00ZONES' }, {signal:expect.any(AbortSignal)});
   expect(result.isError).toBeFalsy();
   expect(result.structuredContent).toMatchObject({
     action: 'query', connection: 'linkq-test', database: 'L80LINKQ.TEST', rowCount: 1
@@ -186,7 +191,7 @@ it('routes the existing read-only investigator through the single database MCP t
   registerDatabaseTool(reg, execute, incident);
 
   const columns = await invoke({ action: 'column_search', search: 'Tien' });
-  expect(execute).toHaveBeenCalledWith({ action: 'list_connections' });
+  expect(execute).toHaveBeenCalledWith({ action: 'list_connections' }, {signal:expect.any(AbortSignal)});
   expect(incident.columnSearch).toHaveBeenCalledWith('linkq-test', 'Tien');
   expect(columns.structuredContent).toMatchObject({ action: 'column_search', database: 'L80LINKQ.TEST' });
 
@@ -299,7 +304,7 @@ it('exposes fixed growth diagnostics to the model without model-authored SQL', a
 
   const result = await invoke({ action: 'growth_diagnostics', connection: 'linkq-test' });
 
-  expect(execute).toHaveBeenCalledWith({ action: 'growth_diagnostics', connection: 'linkq-test' });
+  expect(execute).toHaveBeenCalledWith({ action: 'growth_diagnostics', connection: 'linkq-test' }, {signal:expect.any(AbortSignal)});
   expect(result.isError).toBeFalsy();
   expect(result.structuredContent).toMatchObject({
     action: 'growth_diagnostics',
@@ -328,7 +333,7 @@ it('returns authoritative credential-free connection/default metadata to the mod
 
   const result = await invoke({ action: 'list_connections' });
 
-  expect(execute).toHaveBeenCalledWith({ action: 'list_connections' });
+  expect(execute).toHaveBeenCalledWith({ action: 'list_connections' }, {signal:expect.any(AbortSignal)});
   expect(result.isError).toBeFalsy();
   expect(result.structuredContent).toMatchObject({ action: 'list_connections', defaultConnectionId: 'asuz' });
   expect((result.structuredContent as { connections: unknown[] }).connections).toEqual(expect.arrayContaining([
@@ -361,7 +366,7 @@ it('returns the current Database Workspace context without requiring a connectio
 
   const result = await invoke({ action: 'workspace_context' });
 
-  expect(execute).toHaveBeenCalledWith({ action: 'workspace_context' });
+  expect(execute).toHaveBeenCalledWith({ action: 'workspace_context' }, {signal:expect.any(AbortSignal)});
   expect(result.isError).toBeFalsy();
   expect(result.structuredContent).toMatchObject({
     action: 'workspace_context',
@@ -389,7 +394,7 @@ it('accepts bounded object-catalog search without requiring raw SQL', async () =
 
   const result = await invoke({ action: 'search_objects', search: 'L00', types: ['table'], limit: 20 });
 
-  expect(execute).toHaveBeenCalledWith({ action: 'search_objects', search: 'L00', types: ['table'], limit: 20 });
+  expect(execute).toHaveBeenCalledWith({ action: 'search_objects', search: 'L00', types: ['table'], limit: 20 }, {signal:expect.any(AbortSignal)});
   expect(result.isError).toBeFalsy();
   expect(result.structuredContent).toMatchObject({ action: 'search_objects', objects: [{ name: 'L00ZONES' }] });
   await server.close();
@@ -418,12 +423,15 @@ it('forwards the MCP cancellation signal to the database executor', async () => 
   reg.register = ((_name: string, _config: any, handler: (args: any, context?: { signal?: AbortSignal }) => Promise<ToolResult>) => {
     invoke = handler;
   }) as typeof reg.register;
-  const execute = vi.fn(async () => ({ action: 'test' as const, connection: 'linkq-test', database: 'L80LINKQ.TEST', ok: true as const, elapsedMs: 1 }));
+  let markStarted!:()=>void; const started=new Promise<void>(resolve=>{markStarted=resolve;});
+  let received:AbortSignal|undefined;
+  const execute = vi.fn(async (_input:unknown, options?:{signal?:AbortSignal}) => {received=options?.signal;markStarted();return new Promise<never>(()=>{});});
   registerDatabaseTool(reg, execute);
   const controller = new AbortController();
 
-  await invoke({ action: 'test' }, { signal: controller.signal });
-
-  expect(execute).toHaveBeenCalledWith({ action: 'test' }, { signal: controller.signal });
+  const running=invoke({ action: 'test' }, { signal: controller.signal });await started;controller.abort();
+  const result=await running;
+  expect(execute).toHaveBeenCalledWith({ action: 'test' }, { signal: expect.any(AbortSignal) });
+  expect(received?.aborted).toBe(true);expect(result.isError).toBe(true);
   await server.close();
 });

@@ -4,6 +4,8 @@ import { createHash } from 'node:crypto';
 import { safeStorage } from 'electron';
 import { isEncryptionAvailable, secureStorageCiphertextIsProtected } from '../secrets.js';
 import type { DatabaseConnectionProfile } from '../../shared/database.js';
+import { credentialOwner, sameDatabaseCredentialScope } from './profile-credential-scope.js';
+import { readDatabaseSettings } from './store.js';
 
 const FILE_NAME = 'database-secrets.bin';
 let credentialsPath = '';
@@ -32,6 +34,7 @@ export function initDatabaseCredentials(userDataDir: string): void {
  * not change which SQL Server principal receives the password.
  */
 export function databaseCredentialBinding(profile: DatabaseConnectionProfile): string {
+  if (profile.authentication.type === 'ssms') throw new Error('Native SSMS profiles do not have COS credential bindings.');
   const authentication = profile.authentication.type === 'sql'
     ? { type: 'sql', user: profile.authentication.user.trim().toLowerCase() }
     : {
@@ -99,6 +102,7 @@ function enqueue<T>(operation: () => Promise<T>): Promise<T> {
 }
 
 export async function bindLegacyDatabaseCredential(profile: DatabaseConnectionProfile): Promise<void> {
+  if (profile.credentialProfileId || profile.authentication.type === 'ssms') return;
   return enqueue(async () => {
     const key = slot(profile.id);
     const current = await readAll();
@@ -111,6 +115,17 @@ export async function bindLegacyDatabaseCredential(profile: DatabaseConnectionPr
 }
 
 export async function getDatabasePassword(profile: DatabaseConnectionProfile): Promise<string | null> {
+  if (profile.authentication.type === 'ssms') return null;
+  if (profile.credentialProfileId) {
+    const settings = await readDatabaseSettings();
+    const committed = settings.connections.find(row => row.id === profile.id);
+    if (!committed || committed.credentialProfileId !== profile.credentialProfileId || committed.database !== profile.database
+      || !sameDatabaseCredentialScope(committed, profile)) return null;
+    const owner = credentialOwner(committed, settings.connections);
+    if (!owner) return null;
+    const current = await getDatabasePassword(owner);
+    return databaseCredentialBinding(profile) === databaseCredentialBinding(owner) ? current : null;
+  }
   const key = slot(profile.id);
   let value = (await readAll())[key];
   if (typeof value === 'string') {
@@ -126,9 +141,11 @@ export async function hasDatabasePassword(profile: DatabaseConnectionProfile): P
 }
 
 export async function databasePasswordPresence(profiles: readonly DatabaseConnectionProfile[]): Promise<Record<string, boolean>> {
-  const all = await readAll();
+  const all = profiles.some(profile=>profile.authentication.type!=='ssms') ? await readAll() : {};
   return Object.fromEntries(profiles.map(profile => {
-    const value = all[slot(profile.id)];
+    if (profile.authentication.type === 'ssms') return [profile.id,false];
+    const owner = credentialOwner(profile, profiles);
+    const value = owner ? all[slot(owner.id)] : undefined;
     const present = typeof value === 'string'
       ? value.length > 0
       : Boolean(value?.password) && value!.binding === databaseCredentialBinding(profile);
@@ -139,6 +156,8 @@ export async function databasePasswordPresence(profiles: readonly DatabaseConnec
 /** SQL Server passwords are opaque values; leading/trailing spaces are significant. */
 export function setDatabasePassword(profile: DatabaseConnectionProfile, password: string): Promise<void> {
   return enqueue(async () => {
+    if (profile.authentication.type === 'ssms') throw new Error('Native SSMS credentials remain with SSMS.');
+    if (profile.credentialProfileId) throw new Error('Linked credentials belong to the selected owner. Detach before setting a separate password.');
     const key = slot(profile.id);
     const current = await readAll();
     if (password === '') delete current[key];

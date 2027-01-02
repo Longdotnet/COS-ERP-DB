@@ -155,4 +155,20 @@ describe('database growth history', () => {
     expect(comparison.tableDeltas[0]).toMatchObject({ name: 'History', state: 'matched', baselineObjectId: 1, currentObjectId: 99 });
     expect(comparison.schemaDeltas[0]).toMatchObject({ name: 'History', columnChanged: true, indexChanged: true });
   });
+  it('round-trips unavailable measures and does not trust ambiguous zeros in old snapshots', async () => {
+    const legacy = await saveDatabaseGrowthSnapshot('fixture', {
+      database: 'ERP', capturedAt: '2025-09-15T00:00:00.000Z',
+      summary: { totalMb: 1000, dataMb: 800, logMb: 200, dataUsedMb: 0, logUsedMb: 0, logUsedPercent: 0, tableCount: 0 }
+    });
+    const modern = await saveDatabaseGrowthSnapshot('fixture', {
+      captureVersion: 2, measurementVersion: 1, database: 'ERP', capturedAt: '2026-09-15T00:00:00.000Z',
+      summary: { totalMb: 1000, dataMb: 800, logMb: 200, dataUsedMb: 0, logUsedMb: null, logUsedPercent: null, tableCount: 0 }
+    });
+    const result = await readDatabaseGrowthHistory('fixture');
+    expect(result.snapshots[0]!.summary).toMatchObject({ dataUsedMb: 0, logUsedMb: null, tableCount: 0 });
+    expect(result.snapshots[1]!.summary).toMatchObject({ dataUsedMb: null, logUsedMb: null, tableCount: null });
+    expect(legacy.snapshots).toHaveLength(1);
+    expect(modern.snapshots).toHaveLength(2);
+  });
+
 });

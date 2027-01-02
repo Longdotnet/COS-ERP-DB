@@ -1,3 +1,4 @@
+import { runDatabaseOperation, databaseOperationSignal, type DatabaseOperationOptions } from '../../main/database/operation.js';
 import { randomUUID } from 'node:crypto';
 import type {
   DatabaseColumnProfileRequest,
@@ -68,80 +69,80 @@ function redact(error: unknown, password: string): Error {
   return new Error(message);
 }
 
-export async function executeColumnSearch(connectionId: string, search: string): Promise<DatabaseColumnSearchResult> {
+async function executeColumnSearchCore(connectionId: string, search: string): Promise<DatabaseColumnSearchResult> {
   const profile = await resolved(connectionId);
   try {
     return await searchSqlServerColumns(profile.id, profile.connection, search);
   } catch (error) {
-    throw redact(error, profile.connection.authentication.password);
+    throw redact(error, profile.connection.authentication.password ?? '');
   }
 }
 
-export async function executeColumnProfile(request: DatabaseColumnProfileRequest): Promise<DatabaseColumnProfileResult> {
+async function executeColumnProfileCore(request: DatabaseColumnProfileRequest): Promise<DatabaseColumnProfileResult> {
   const profile = await resolved(request.connection);
   try {
     return await profileSqlServerColumn(profile.id, profile.connection, request.objectId, request.column);
   } catch (error) {
-    throw redact(error, profile.connection.authentication.password);
+    throw redact(error, profile.connection.authentication.password ?? '');
   }
 }
 
-export async function executeTableScaleProfile(request: DatabaseTableScaleProfileRequest): Promise<DatabaseTableScaleProfileResult> {
+async function executeTableScaleProfileCore(request: DatabaseTableScaleProfileRequest): Promise<DatabaseTableScaleProfileResult> {
   const profile = await resolved(request.connection);
   try {
     return await profileSqlServerTableScale(profile.id, profile.connection, request.objectId);
   } catch (error) {
-    throw redact(error, profile.connection.authentication.password);
+    throw redact(error, profile.connection.authentication.password ?? '');
   }
 }
 
-export async function executeFieldConsumers(request: DatabaseFieldConsumerRequest): Promise<DatabaseFieldConsumersResult> {
+async function executeFieldConsumersCore(request: DatabaseFieldConsumerRequest): Promise<DatabaseFieldConsumersResult> {
   const profile = await resolved(request.connection);
   try {
     return await readSqlServerFieldConsumers(profile.id, profile.connection, request.objectId, request.column);
   } catch (error) {
-    throw redact(error, profile.connection.authentication.password);
+    throw redact(error, profile.connection.authentication.password ?? '');
   }
 }
 
-export async function executeLivePerformance(connectionId: string): Promise<DatabaseLivePerformanceResult> {
+async function executeLivePerformanceCore(connectionId: string): Promise<DatabaseLivePerformanceResult> {
   const profile = await resolved(connectionId);
   try {
     return await readSqlServerLivePerformance(profile.id, profile.connection);
   } catch (error) {
-    throw redact(error, profile.connection.authentication.password);
+    throw redact(error, profile.connection.authentication.password ?? '');
   }
 }
 
-export async function executeQueryStore(request: DatabaseQueryStoreRequest): Promise<DatabaseQueryStoreResult> {
+async function executeQueryStoreCore(request: DatabaseQueryStoreRequest): Promise<DatabaseQueryStoreResult> {
   const profile = await resolved(request.connection);
   try {
     return await readSqlServerQueryStore(profile.id, profile.connection, { hours: request.hours, sort: request.sort });
   } catch (error) {
-    throw redact(error, profile.connection.authentication.password);
+    throw redact(error, profile.connection.authentication.password ?? '');
   }
 }
 
-export async function executeDeadlocks(connectionId: string): Promise<DatabaseDeadlockHistoryResult> {
+async function executeDeadlocksCore(connectionId: string): Promise<DatabaseDeadlockHistoryResult> {
   const profile = await resolved(connectionId);
   try {
     return await readSqlServerDeadlocks(profile.id, profile.connection);
   } catch (error) {
-    throw redact(error, profile.connection.authentication.password);
+    throw redact(error, profile.connection.authentication.password ?? '');
   }
 }
 
-export async function executeSourceTrace(request: DatabaseSourceTraceRequest): Promise<DatabaseSourceTraceResult> {
+async function executeSourceTraceCore(request: DatabaseSourceTraceRequest): Promise<DatabaseSourceTraceResult> {
   const profile = await resolved(request.connection);
   try {
     const flow = await readSqlServerFieldConsumers(profile.id, profile.connection, request.objectId, request.column);
-    return await traceApplicationSource(profile.id, profile.connection.database ?? '', flow, request.sourceRoot);
+    return await traceApplicationSource(profile.id, profile.connection.database ?? '', flow, request.sourceRoot, { signal: databaseOperationSignal() });
   } catch (error) {
-    throw redact(error, profile.connection.authentication.password);
+    throw redact(error, profile.connection.authentication.password ?? '');
   }
 }
 
-export async function executeIncidentCauseTrace(request: DatabaseIncidentCauseTraceRequest): Promise<DatabaseIncidentCauseTraceResult> {
+async function executeIncidentCauseTraceCore(request: DatabaseIncidentCauseTraceRequest): Promise<DatabaseIncidentCauseTraceResult> {
   const startedAt = Date.now();
   const profile = await resolved(request.connection);
   const sql = request.sql.slice(0, 8_000);
@@ -171,7 +172,7 @@ export async function executeIncidentCauseTrace(request: DatabaseIncidentCauseTr
       confirmedField = exact;
       const flow = await readSqlServerFieldConsumers(profile.id, profile.connection, exact.objectId, exact.column);
       consumers = flow.consumers;
-      const traced = await traceApplicationSource(profile.id, profile.connection.database ?? '', flow, request.sourceRoot);
+      const traced = await traceApplicationSource(profile.id, profile.connection.database ?? '', flow, request.sourceRoot, { signal: databaseOperationSignal() });
       source = {
         sourceRoot: traced.sourceRoot,
         searchedFiles: traced.searchedFiles,
@@ -194,11 +195,11 @@ export async function executeIncidentCauseTrace(request: DatabaseIncidentCauseTr
             ? [procedure.name, ...(procedure.schema ? [`${procedure.schema}.${procedure.name}`] : [])]
             : [],
           table: table?.name ?? null
-        });
+        }, { signal: databaseOperationSignal() });
       }
     }
   } catch (error) {
-    throw redact(error, profile.connection.authentication.password);
+    throw redact(error, profile.connection.authentication.password ?? '');
   }
 
   if (!candidates.length) limitations.push('No reliable stored procedure, table or explicit DML column could be extracted from this SQL text.');
@@ -219,25 +220,25 @@ export async function executeIncidentCauseTrace(request: DatabaseIncidentCauseTr
   };
 }
 
-export async function executeJobs(connectionId: string): Promise<DatabaseJobsResult> {
+async function executeJobsCore(connectionId: string): Promise<DatabaseJobsResult> {
   const profile = await resolved(connectionId);
   try {
     return await readSqlServerJobs(profile.id, profile.connection);
   } catch (error) {
-    throw redact(error, profile.connection.authentication.password);
+    throw redact(error, profile.connection.authentication.password ?? '');
   }
 }
 
-export async function executeServerIncidentHistory(connectionId?: string): Promise<DatabaseServerIncidentHistoryResult> {
+async function executeServerIncidentHistoryCore(connectionId?: string): Promise<DatabaseServerIncidentHistoryResult> {
   const profile = await resolved(connectionId);
   try {
     return await readSqlServerDiagnosticHistory(profile.id, profile.connection);
   } catch (error) {
-    throw redact(error, profile.connection.authentication.password);
+    throw redact(error, profile.connection.authentication.password ?? '');
   }
 }
 
-export async function executeSchemaCompare(request: DatabaseSchemaCompareRequest): Promise<DatabaseSchemaCompareResult> {
+async function executeSchemaCompareCore(request: DatabaseSchemaCompareRequest): Promise<DatabaseSchemaCompareResult> {
   if (request.baselineConnection.toLowerCase() === request.currentConnection.toLowerCase()) {
     throw new Error('Baseline and Current must be different database connections.');
   }
@@ -253,29 +254,29 @@ export async function executeSchemaCompare(request: DatabaseSchemaCompareRequest
       current.connection
     );
   } catch (error) {
-    throw redact(redact(error, baseline.connection.authentication.password), current.connection.authentication.password);
+    throw redact(redact(error, baseline.connection.authentication.password ?? ''), current.connection.authentication.password ?? '');
   }
 }
 
-export async function executeHealthGate(connectionId?: string): Promise<DatabaseHealthGateResult> {
+async function executeHealthGateCore(connectionId?: string): Promise<DatabaseHealthGateResult> {
   const profile = await resolved(connectionId);
   try {
     return await readDatabaseHealthGate(profile.id, profile.connection);
   } catch (error) {
-    throw redact(error, profile.connection.authentication.password);
+    throw redact(error, profile.connection.authentication.password ?? '');
   }
 }
 
-export async function executeDeploymentFingerprint(connectionId?: string): Promise<DatabaseDeploymentFingerprint> {
+async function executeDeploymentFingerprintCore(connectionId?: string): Promise<DatabaseDeploymentFingerprint> {
   const profile = await resolved(connectionId);
   try {
     return await readDatabaseDeploymentFingerprint(profile.id, profile.connection);
   } catch (error) {
-    throw redact(error, profile.connection.authentication.password);
+    throw redact(error, profile.connection.authentication.password ?? '');
   }
 }
 
-export async function executeDeploymentCompare(request: DatabaseSchemaCompareRequest): Promise<DatabaseDeploymentCompareResult> {
+async function executeDeploymentCompareCore(request: DatabaseSchemaCompareRequest): Promise<DatabaseDeploymentCompareResult> {
   if (request.baselineConnection.toLowerCase() === request.currentConnection.toLowerCase()) {
     throw new Error('Baseline and Current must be different database connections.');
   }
@@ -313,11 +314,11 @@ export async function executeDeploymentCompare(request: DatabaseSchemaCompareReq
       ]
     };
   } catch (error) {
-    throw redact(redact(error, baseline.connection.authentication.password), current.connection.authentication.password);
+    throw redact(redact(error, baseline.connection.authentication.password ?? ''), current.connection.authentication.password ?? '');
   }
 }
 
-export async function executeDataTimeline(request: DatabaseDataTimelineRequest): Promise<DatabaseDataTimelineResult> {
+async function executeDataTimelineCore(request: DatabaseDataTimelineRequest): Promise<DatabaseDataTimelineResult> {
   const profile = await resolved(request.connection);
   try {
     return await readDatabaseDataTimeline(
@@ -328,11 +329,11 @@ export async function executeDataTimeline(request: DatabaseDataTimelineRequest):
       request.limit
     );
   } catch (error) {
-    throw redact(error, profile.connection.authentication.password);
+    throw redact(error, profile.connection.authentication.password ?? '');
   }
 }
 
-export async function diagnoseIncident(connectionId?: string): Promise<DatabaseIncidentSnapshot> {
+async function diagnoseIncidentCore(connectionId?: string): Promise<DatabaseIncidentSnapshot> {
   const profile = await resolved(connectionId);
   const capturedAt = new Date().toISOString();
   const [growthSettled, performanceSettled, jobsSettled] = await Promise.allSettled([
@@ -366,20 +367,20 @@ export async function diagnoseIncident(connectionId?: string): Promise<DatabaseI
     jobs: (jobs?.jobs ?? []).slice(0, 200),
     findings: (growth?.findings ?? []).map(finding => ({ severity: finding.severity, title: finding.title, detail: finding.detail })),
     limitations: [...new Set(limitations)].map(item => {
-      const password = profile.connection.authentication.password;
+      const password = profile.connection.authentication.password ?? '';
       return password ? item.split(password).join('[redacted]') : item;
     })
   };
   return snapshot;
 }
 
-export async function diagnoseIncidentForWatch(connectionId: string): Promise<DatabaseIncidentSnapshot> {
+async function diagnoseIncidentForWatchCore(connectionId: string): Promise<DatabaseIncidentSnapshot> {
   const profile = await resolved(connectionId);
   let performance: DatabaseLivePerformanceResult;
   try {
     performance = await readSqlServerLivePerformance(profile.id, profile.connection);
   } catch (error) {
-    throw redact(error, profile.connection.authentication.password);
+    throw redact(error, profile.connection.authentication.password ?? '');
   }
 
   const hasIncident = performance.incidentSessions.some(session => session.reasonMask !== 0);
@@ -423,7 +424,7 @@ export async function diagnoseIncidentForWatch(connectionId: string): Promise<Da
     limitations.push(`SQL Agent capture failed: ${jobsSettled.reason instanceof Error ? jobsSettled.reason.message : String(jobsSettled.reason)}`);
   }
 
-  const password = profile.connection.authentication.password;
+  const password = profile.connection.authentication.password ?? '';
   return {
     id: randomUUID(),
     connection: profile.id,
@@ -445,8 +446,8 @@ export async function diagnoseIncidentForWatch(connectionId: string): Promise<Da
   };
 }
 
-export async function captureIncident(connectionId: string): Promise<DatabaseIncidentHistoryResult> {
-  return saveDatabaseIncidentSnapshot(await diagnoseIncident(connectionId));
+async function captureIncidentCore(connectionId: string): Promise<DatabaseIncidentHistoryResult> {
+  const snapshot=await diagnoseIncidentCore(connectionId); databaseOperationSignal()?.throwIfAborted(); return saveDatabaseIncidentSnapshot(snapshot);
 }
 
 export function readIncidentHistory(connectionId: string): Promise<DatabaseIncidentHistoryResult> {
@@ -459,4 +460,81 @@ export function deleteIncident(connectionId: string, snapshotId: string): Promis
 
 export function clearIncidentHistory(connectionId: string): Promise<DatabaseIncidentHistoryResult> {
   return clearDatabaseIncidentHistory(connectionId);
+}
+
+
+export function executeColumnSearch(connectionId: string, search: string, options: DatabaseOperationOptions = {}): Promise<DatabaseColumnSearchResult> {
+  return runDatabaseOperation(options, () => executeColumnSearchCore(connectionId, search));
+}
+
+export function executeColumnProfile(request: DatabaseColumnProfileRequest, options: DatabaseOperationOptions = {}): Promise<DatabaseColumnProfileResult> {
+  return runDatabaseOperation(options, () => executeColumnProfileCore(request));
+}
+
+export function executeTableScaleProfile(request: DatabaseTableScaleProfileRequest, options: DatabaseOperationOptions = {}): Promise<DatabaseTableScaleProfileResult> {
+  return runDatabaseOperation(options, () => executeTableScaleProfileCore(request));
+}
+
+export function executeFieldConsumers(request: DatabaseFieldConsumerRequest, options: DatabaseOperationOptions = {}): Promise<DatabaseFieldConsumersResult> {
+  return runDatabaseOperation(options, () => executeFieldConsumersCore(request));
+}
+
+export function executeLivePerformance(connectionId: string, options: DatabaseOperationOptions = {}): Promise<DatabaseLivePerformanceResult> {
+  return runDatabaseOperation(options, () => executeLivePerformanceCore(connectionId));
+}
+
+export function executeQueryStore(request: DatabaseQueryStoreRequest, options: DatabaseOperationOptions = {}): Promise<DatabaseQueryStoreResult> {
+  return runDatabaseOperation(options, () => executeQueryStoreCore(request));
+}
+
+export function executeDeadlocks(connectionId: string, options: DatabaseOperationOptions = {}): Promise<DatabaseDeadlockHistoryResult> {
+  return runDatabaseOperation(options, () => executeDeadlocksCore(connectionId));
+}
+
+export function executeSourceTrace(request: DatabaseSourceTraceRequest, options: DatabaseOperationOptions = {}): Promise<DatabaseSourceTraceResult> {
+  return runDatabaseOperation(options, () => executeSourceTraceCore(request));
+}
+
+export function executeIncidentCauseTrace(request: DatabaseIncidentCauseTraceRequest, options: DatabaseOperationOptions = {}): Promise<DatabaseIncidentCauseTraceResult> {
+  return runDatabaseOperation(options, () => executeIncidentCauseTraceCore(request));
+}
+
+export function executeJobs(connectionId: string, options: DatabaseOperationOptions = {}): Promise<DatabaseJobsResult> {
+  return runDatabaseOperation(options, () => executeJobsCore(connectionId));
+}
+
+export function executeServerIncidentHistory(connectionId?: string, options: DatabaseOperationOptions = {}): Promise<DatabaseServerIncidentHistoryResult> {
+  return runDatabaseOperation(options, () => executeServerIncidentHistoryCore(connectionId));
+}
+
+export function executeSchemaCompare(request: DatabaseSchemaCompareRequest, options: DatabaseOperationOptions = {}): Promise<DatabaseSchemaCompareResult> {
+  return runDatabaseOperation(options, () => executeSchemaCompareCore(request));
+}
+
+export function executeHealthGate(connectionId?: string, options: DatabaseOperationOptions = {}): Promise<DatabaseHealthGateResult> {
+  return runDatabaseOperation(options, () => executeHealthGateCore(connectionId));
+}
+
+export function executeDeploymentFingerprint(connectionId?: string, options: DatabaseOperationOptions = {}): Promise<DatabaseDeploymentFingerprint> {
+  return runDatabaseOperation(options, () => executeDeploymentFingerprintCore(connectionId));
+}
+
+export function executeDeploymentCompare(request: DatabaseSchemaCompareRequest, options: DatabaseOperationOptions = {}): Promise<DatabaseDeploymentCompareResult> {
+  return runDatabaseOperation(options, () => executeDeploymentCompareCore(request));
+}
+
+export function executeDataTimeline(request: DatabaseDataTimelineRequest, options: DatabaseOperationOptions = {}): Promise<DatabaseDataTimelineResult> {
+  return runDatabaseOperation(options, () => executeDataTimelineCore(request));
+}
+
+export function diagnoseIncident(connectionId?: string, options: DatabaseOperationOptions = {}): Promise<DatabaseIncidentSnapshot> {
+  return runDatabaseOperation(options, () => diagnoseIncidentCore(connectionId));
+}
+
+export function diagnoseIncidentForWatch(connectionId: string, options: DatabaseOperationOptions = {}): Promise<DatabaseIncidentSnapshot> {
+  return runDatabaseOperation(options, () => diagnoseIncidentForWatchCore(connectionId));
+}
+
+export function captureIncident(connectionId: string, options: DatabaseOperationOptions = {}): Promise<DatabaseIncidentHistoryResult> {
+  return runDatabaseOperation(options, () => captureIncidentCore(connectionId));
 }

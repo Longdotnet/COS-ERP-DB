@@ -17,10 +17,10 @@ const summarySchema = z.object({
   totalMb: z.number().finite().nonnegative(),
   dataMb: z.number().finite().nonnegative(),
   logMb: z.number().finite().nonnegative(),
-  dataUsedMb: z.number().finite().nonnegative(),
-  logUsedMb: z.number().finite().nonnegative(),
-  logUsedPercent: z.number().finite().nonnegative(),
-  tableCount: z.number().finite().nonnegative()
+  dataUsedMb: z.number().finite().nonnegative().nullable(),
+  logUsedMb: z.number().finite().nonnegative().nullable(),
+  logUsedPercent: z.number().finite().nonnegative().nullable(),
+  tableCount: z.number().finite().nonnegative().nullable()
 }).strict();
 
 const tableSchema = z.object({
@@ -55,6 +55,7 @@ const tableFingerprintSchema = z.object({
 
 export const databaseGrowthSnapshotInputSchema = z.object({
   captureVersion: z.literal(2).optional(),
+  measurementVersion: z.literal(1).optional(),
   database: z.string().max(256),
   capturedAt: z.string().datetime(),
   summary: summarySchema,
@@ -89,10 +90,28 @@ export function initDatabaseGrowthHistory(userDataDir: string): void {
   historyPath = path.join(userDataDir, FILE_NAME);
 }
 
+function normalizeLegacyMeasurements(snapshot: DatabaseGrowthSnapshot): DatabaseGrowthSnapshot {
+  if (snapshot.measurementVersion === 1) return snapshot;
+  const summary = { ...snapshot.summary };
+  const limitations = [...(snapshot.limitations ?? [])];
+  const dataFiles = snapshot.files?.filter(file => file.type === 'data') ?? [];
+  if (dataFiles.some(file => file.usedMb === null) || summary.dataUsedMb === 0) summary.dataUsedMb = null;
+  if (summary.logUsedMb === 0 || summary.logUsedPercent === 0 || limitations.some(value => /transaction-log usage.*unavailable/i.test(value))) {
+    summary.logUsedMb = null;
+    summary.logUsedPercent = null;
+  }
+  if (summary.tableCount === 0) summary.tableCount = null;
+  if (summary.dataUsedMb === null || summary.logUsedMb === null || summary.tableCount === null) {
+    limitations.push('Legacy capture: unmeasured or ambiguous zero-valued storage metadata is unavailable.');
+  }
+  return { ...snapshot, summary, limitations: [...new Set(limitations)].slice(0, 32) };
+}
+
 async function readFile(): Promise<HistoryFile> {
   const file = assertInitialized();
   try {
-    return historySchema.parse(JSON.parse(await fs.readFile(file, 'utf8')));
+    const saved = historySchema.parse(JSON.parse(await fs.readFile(file, 'utf8')));
+    return { ...saved, snapshots: saved.snapshots.map(normalizeLegacyMeasurements) };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { version: 1, snapshots: [] };
     throw new Error(`Database growth history could not be read: ${error instanceof Error ? error.message : String(error)}`);

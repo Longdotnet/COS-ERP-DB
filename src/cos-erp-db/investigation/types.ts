@@ -229,7 +229,7 @@ export interface DatabaseSchemaCompareResult {
   elapsedMs: number;
 }
 
-export type DatabaseSourceTraceKind = 'field-reference' | 'table-reference' | 'sql-call' | 'winforms-binding';
+export type DatabaseSourceTraceKind = 'field-reference' | 'table-reference' | 'sql-call' | 'winforms-binding' | 'source-text-reference';
 
 export interface DatabaseSourceTraceMatch {
   path: string;
@@ -237,6 +237,7 @@ export interface DatabaseSourceTraceMatch {
   kind: DatabaseSourceTraceKind;
   matchedTerm: string;
   preview: string;
+  sourceHash?: string;
   confidence: DatabaseInvestigationConfidence;
 }
 
@@ -370,7 +371,7 @@ export interface DatabaseDeadlockHistoryResult {
 export type DatabaseHealthCheckStatus = 'ok' | 'attention' | 'critical' | 'unavailable';
 
 export interface DatabaseHealthCheck {
-  id: 'query-store' | 'runtime' | 'deadlocks' | 'jobs' | 'storage-log' | 'server-history';
+  id: 'query-store' | 'runtime' | 'deadlocks' | 'jobs' | 'storage-log' | 'storage-data' | 'storage-table-coverage' | 'server-history';
   status: DatabaseHealthCheckStatus;
   summary: string;
   detail: string;

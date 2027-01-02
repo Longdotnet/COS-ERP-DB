@@ -259,6 +259,15 @@ describe('SQL Server provider', () => {
     expect(request.cancel).toHaveBeenCalledOnce();
   });
 
+  it('cleans up a connection that completes after caller cancellation without starting a query',async()=>{
+    let connectDone!:()=>void,connectStarted!:()=>void;const started=new Promise<void>(r=>{connectStarted=r;});
+    const connected=new Promise<void>(r=>{connectDone=r;});const close=vi.fn(async()=>undefined);const request=vi.fn(()=>streamingRequest([]));
+    const factory:SqlServerPoolFactory=()=>({connect:()=>{connectStarted();return connected;},close,request});
+    const controller=new AbortController();const running=querySqlServer(sqlConnection(),'SELECT 1',factory,{signal:controller.signal});await started;controller.abort();
+    await expect(running).rejects.toMatchObject({name:'AbortError'});expect(request).not.toHaveBeenCalled();connectDone();
+    await vi.waitFor(()=>expect(close).toHaveBeenCalledOnce());expect(request).not.toHaveBeenCalled();
+  });
+
   it('binds named parameters through the driver instead of interpolating values into SQL', async () => {
     const request = streamingRequest([{ object_id: 1 }]);
     const factory: SqlServerPoolFactory = () => ({ connect: async () => undefined, close: async () => undefined, request: () => request });

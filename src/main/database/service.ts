@@ -1,3 +1,4 @@
+import { runDatabaseOperation } from './operation.js';
 import {
   querySqlServer,
   testSqlServerConnection,
@@ -36,7 +37,8 @@ import { readDatabaseGrowthSnapshot } from './growth-history.js';
 import { getDatabaseWorkspaceContext } from './workspace-context.js';
 import { readDatabaseSettings } from './store.js';
 
-export const MAX_DATABASE_SQL_CHARS = 32_000;
+import { assertReadOnlySql, DatabaseServiceError } from './read-only-sql.js';
+export { assertReadOnlySql, DatabaseServiceError, MAX_DATABASE_SQL_CHARS } from './read-only-sql.js';
 export const MAX_DATABASE_ROWS = 200;
 export const MAX_DATABASE_RESULT_BYTES = 1_000_000;
 export const MAX_DATABASE_CONCURRENT_QUERIES = 4;
@@ -124,7 +126,7 @@ interface DatabaseRuntime {
   objectDetails(connection: SqlServerConnection, objectId: number, section: DatabaseObjectDetailRequest['section'], options?: { signal?: AbortSignal }): Promise<DatabaseObjectDetailsResult>;
   growthDiagnostics(connection: SqlServerConnection, options?: { signal?: AbortSignal }): Promise<DatabaseGrowthDiagnosticsResult>;
   workspaceContext(): DatabaseWorkspaceContext | null;
-  test(connection: SqlServerConnection): Promise<{ elapsedMs: number }>;
+  test(connection: SqlServerConnection, options?: {signal?: AbortSignal}): Promise<{ elapsedMs: number }>;
 }
 
 const DEFAULT_RUNTIME: DatabaseRuntime = {
@@ -149,10 +151,8 @@ const DEFAULT_RUNTIME: DatabaseRuntime = {
   objectDetails: (connection, objectId, section, options) => readSqlServerObjectDetails(connection, objectId, section, options),
   growthDiagnostics: (connection, options) => readSqlServerGrowthDiagnostics(connection, options),
   workspaceContext: () => getDatabaseWorkspaceContext(),
-  test: (connection) => testSqlServerConnection(connection)
+  test: (connection, options) => testSqlServerConnection(connection, undefined, options)
 };
-
-export class DatabaseServiceError extends Error {}
 
 interface QueryWaiter {
   resolve: (release: () => void) => void;
@@ -195,6 +195,7 @@ function acquireQuerySlot(key: string, signal?: AbortSignal): Promise<() => void
     gate.active += 1;
     return Promise.resolve(() => releaseQuerySlot(key, gate));
   }
+  if(gate.queue.length>=16)return Promise.reject(new DatabaseServiceError('DATABASE_BUSY: too many queued requests.'));
   return new Promise((resolve, reject) => {
     const waiter: QueryWaiter = { resolve, reject, signal };
     if (signal) {
@@ -211,216 +212,6 @@ function acquireQuerySlot(key: string, signal?: AbortSignal): Promise<() => void
   });
 }
 
-/**
- * Replaces quoted strings/identifiers and comments with spaces while preserving statement
- * punctuation. The read-only validator only trusts tokens that remain visible after this pass.
- */
-function sqlCodeOnly(sql: string): string {
-  let output = '';
-  let index = 0;
-  while (index < sql.length) {
-    const ch = sql[index]!;
-    const next = sql[index + 1];
-
-    if (ch === "'") {
-      output += ' ';
-      index += 1;
-      let closed = false;
-      while (index < sql.length) {
-        if (sql[index] === "'" && sql[index + 1] === "'") {
-          output += '  ';
-          index += 2;
-          continue;
-        }
-        if (sql[index] === "'") {
-          output += ' ';
-          index += 1;
-          closed = true;
-          break;
-        }
-        output += sql[index] === '\n' ? '\n' : ' ';
-        index += 1;
-      }
-      if (!closed) throw new DatabaseServiceError('SQL could not be verified as read-only because a string literal is not closed.');
-      continue;
-    }
-
-    if (ch === '[') {
-      output += ' ';
-      index += 1;
-      let closed = false;
-      while (index < sql.length) {
-        if (sql[index] === ']' && sql[index + 1] === ']') {
-          output += '  ';
-          index += 2;
-          continue;
-        }
-        if (sql[index] === ']') {
-          output += ' ';
-          index += 1;
-          closed = true;
-          break;
-        }
-        output += sql[index] === '\n' ? '\n' : ' ';
-        index += 1;
-      }
-      if (!closed) throw new DatabaseServiceError('SQL could not be verified as read-only because a bracketed identifier is not closed.');
-      continue;
-    }
-
-    if (ch === '"') {
-      output += ' ';
-      index += 1;
-      let closed = false;
-      while (index < sql.length) {
-        if (sql[index] === '"' && sql[index + 1] === '"') {
-          output += '  ';
-          index += 2;
-          continue;
-        }
-        if (sql[index] === '"') {
-          output += ' ';
-          index += 1;
-          closed = true;
-          break;
-        }
-        output += sql[index] === '\n' ? '\n' : ' ';
-        index += 1;
-      }
-      if (!closed) throw new DatabaseServiceError('SQL could not be verified as read-only because a quoted identifier is not closed.');
-      continue;
-    }
-
-    if (ch === '-' && next === '-') {
-      output += '  ';
-      index += 2;
-      while (index < sql.length && sql[index] !== '\n') {
-        output += ' ';
-        index += 1;
-      }
-      continue;
-    }
-
-    if (ch === '/' && next === '*') {
-      output += '  ';
-      index += 2;
-      let depth = 1;
-      while (index < sql.length && depth > 0) {
-        if (sql[index] === '/' && sql[index + 1] === '*') {
-          output += '  ';
-          index += 2;
-          depth += 1;
-          continue;
-        }
-        if (sql[index] === '*' && sql[index + 1] === '/') {
-          output += '  ';
-          index += 2;
-          depth -= 1;
-          continue;
-        }
-        output += sql[index] === '\n' ? '\n' : ' ';
-        index += 1;
-      }
-      if (depth !== 0) throw new DatabaseServiceError('SQL could not be verified as read-only because a block comment is not closed.');
-      continue;
-    }
-
-    output += ch;
-    index += 1;
-  }
-  return output;
-}
-
-const BLOCKED_SQL_TOKENS = new Set([
-  'INSERT',
-  'UPDATE',
-  'DELETE',
-  'MERGE',
-  'DROP',
-  'ALTER',
-  'CREATE',
-  'TRUNCATE',
-  'EXEC',
-  'EXECUTE',
-  'GRANT',
-  'REVOKE',
-  'DENY',
-  'BACKUP',
-  'RESTORE',
-  'DBCC',
-  'INTO',
-  'WAITFOR',
-  'USE',
-  'DECLARE',
-  'SET'
-]);
-
-/**
- * SELECT is not synonymous with side-effect free on SQL Server. These constructs can reach
- * outside the configured database or deliberately acquire locks that interfere with writers.
- * Keep this gate conservative in Read-only mode; Full access is only a stored future policy at
- * this stage and does not bypass the model-facing query tool.
- */
-const BLOCKED_READ_ONLY_EXTERNAL_TOKENS = new Set([
-  'OPENROWSET',
-  'OPENDATASOURCE',
-  'OPENQUERY'
-]);
-
-const BLOCKED_READ_ONLY_LOCK_TOKENS = new Set([
-  'HOLDLOCK',
-  'PAGLOCK',
-  'READCOMMITTEDLOCK',
-  'REPEATABLEREAD',
-  'ROWLOCK',
-  'SERIALIZABLE',
-  'TABLOCK',
-  'TABLOCKX',
-  'UPDLOCK',
-  'XLOCK'
-]);
-
-/** Conservative V0 gate: if the statement cannot be proven to be one SELECT/CTE query, refuse it. */
-export function assertReadOnlySql(sql: string): string {
-  const command = sql.trim();
-  if (command === '') throw new DatabaseServiceError('SQL must not be blank.');
-  if (command.length > MAX_DATABASE_SQL_CHARS) {
-    throw new DatabaseServiceError(`SQL is too long. Maximum length is ${MAX_DATABASE_SQL_CHARS} characters.`);
-  }
-
-  const code = sqlCodeOnly(command);
-  const semicolons = [...code.matchAll(/;/g)].map((match) => match.index ?? -1);
-  if (semicolons.length > 1 || (semicolons.length === 1 && code.slice(semicolons[0]! + 1).trim() !== '')) {
-    throw new DatabaseServiceError('Only one read-only SQL statement is allowed per database call.');
-  }
-
-  const statement = semicolons.length === 1 ? code.slice(0, semicolons[0]) : code;
-  const tokens = [...statement.matchAll(/[A-Za-z_][A-Za-z0-9_$#@]*/g)].map((match) => match[0]!.toUpperCase());
-  if (tokens.length === 0 || (tokens[0] !== 'SELECT' && tokens[0] !== 'WITH')) {
-    throw new DatabaseServiceError('Only read-only SELECT queries are allowed.');
-  }
-  const blocked = tokens.find((token) => BLOCKED_SQL_TOKENS.has(token));
-  if (blocked) {
-    throw new DatabaseServiceError(
-      blocked === 'INTO' ? 'SELECT INTO is not allowed.' : `SQL keyword ${blocked} is not allowed by the read-only database tool.`
-    );
-  }
-  if (/\bNEXT\s+VALUE\s+FOR\b/i.test(statement)) {
-    throw new DatabaseServiceError('NEXT VALUE FOR is not allowed in read-only mode because it advances a SQL Server sequence.');
-  }
-  const external = tokens.find((token) => BLOCKED_READ_ONLY_EXTERNAL_TOKENS.has(token));
-  if (external) {
-    throw new DatabaseServiceError(`External data access ${external} is not allowed in read-only mode.`);
-  }
-  const lock = tokens.find((token) => BLOCKED_READ_ONLY_LOCK_TOKENS.has(token));
-  if (lock) {
-    throw new DatabaseServiceError(`SQL locking hint ${lock} is not allowed in read-only mode.`);
-  }
-  // SQL Server's client batch separator is not part of T-SQL, but refusing it here gives a
-  // deterministic single-statement answer before the driver sees a copied SSMS script.
-  if (tokens.includes('GO')) throw new DatabaseServiceError('SQL batch separator GO is not allowed.');
-  return command;
-}
 
 function jsonSafe(value: unknown, depth = 0): unknown {
   if (value === null || value === undefined || typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
@@ -460,7 +251,7 @@ function redactError(error: unknown, password: string): DatabaseServiceError {
   return new DatabaseServiceError(message);
 }
 
-export async function executeDatabaseAction(
+async function executeDatabaseActionCore(
   input: DatabaseActionInput,
   runtime: DatabaseRuntime = DEFAULT_RUNTIME,
   options: { signal?: AbortSignal } = {}
@@ -481,12 +272,12 @@ export async function executeDatabaseAction(
     throw new DatabaseServiceError(error instanceof Error ? error.message : String(error));
   }
   const connection = profile.connection;
-  const password = connection.authentication.password;
+  const password = connection.authentication.password ?? '';
   const database = connection.database ?? '';
 
   try {
     if (input.action === 'test') {
-      const result = await runtime.test(connection);
+      const result = await runtime.test(connection, options);
       return {
         action: 'test',
         connection: profile.id,
@@ -584,6 +375,10 @@ export async function executeDatabaseAction(
   }
 }
 
+export function executeDatabaseAction(input:DatabaseActionInput,runtime:DatabaseRuntime=DEFAULT_RUNTIME,options:{signal?:AbortSignal}={}):Promise<DatabaseActionOutput>{
+ return runDatabaseOperation(options,signal=>executeDatabaseActionCore(input,runtime,{signal}));
+}
+
 /** Local renderer-only structured mutation. This is intentionally not part of DatabaseActionInput/MCP. */
 export async function executeDatabaseTableCellUpdate(
   input: DatabaseTableCellUpdateRequest,
@@ -599,7 +394,7 @@ export async function executeDatabaseTableCellUpdate(
   if (profile.accessMode !== 'full-access') {
     throw new DatabaseServiceError(`DATABASE_READ_ONLY: connection "${profile.id}" does not allow writes.`);
   }
-  const password = profile.connection.authentication.password;
+  const password = profile.connection.authentication.password ?? '';
   const release = await acquireQuerySlot(profile.id, options.signal);
   try {
     const { connection: _connection, ...request } = input;
@@ -624,7 +419,7 @@ export async function executeDatabaseGrowthCapture(
   } catch (error) {
     throw new DatabaseServiceError(error instanceof Error ? error.message : String(error));
   }
-  const password = profile.connection.authentication.password;
+  const password = profile.connection.authentication.password ?? '';
   const release = await acquireQuerySlot(profile.id, options.signal);
   try {
     const capture = runtime === DEFAULT_RUNTIME
@@ -649,9 +444,9 @@ function snapshotAsGrowthCapture(snapshot: DatabaseGrowthSnapshot): DatabaseGrow
     summary: snapshot.summary,
     files: snapshot.files ?? [],
     tables: snapshot.tables ?? snapshot.largestTables ?? [],
-    tablesTruncated: snapshot.tablesTruncated ?? legacy,
+    tablesTruncated: Boolean(snapshot.tablesTruncated || legacy || snapshot.summary.tableCount !== (snapshot.tables ?? snapshot.largestTables ?? []).length),
     tableFingerprints: snapshot.tableFingerprints ?? [],
-    schemaTruncated: snapshot.schemaTruncated ?? schemaUnavailable,
+    schemaTruncated: Boolean(snapshot.schemaTruncated || schemaUnavailable || snapshot.summary.tableCount !== (snapshot.tableFingerprints ?? []).length),
     limitations: [
       ...(snapshot.limitations ?? []),
       ...(legacy ? ['This legacy snapshot contains only a bounded table list and no complete database-file capture. Table attribution and file-level comparison are incomplete.'] : []),

@@ -184,10 +184,15 @@ export async function readSqlServerGrowthCapture(
       .slice(0, MAX_GROWTH_CAPTURE_TABLES)
       .map(tableFromRow)
       .filter((table): table is DatabaseGrowthTableSummary => table !== null);
-    if (tablesTruncated) {
+    if (diagnostics.summary.tableCount === null || diagnostics.summary.tableCount !== tables.length) {
+      tablesTruncated = true;
+      limitations.push("Full table coverage could not be verified against the visible table count.");
+    }
+    if (result.truncated || result.rows.length > MAX_GROWTH_CAPTURE_TABLES) {
       limitations.push(`Table storage capture was limited to ${MAX_GROWTH_CAPTURE_TABLES.toLocaleString('en-US')} user tables.`);
     }
   } catch {
+    tablesTruncated = true;
     limitations.push('Full per-table storage capture is unavailable for this login. Database comparison can still compare file allocation and log usage.');
   }
 
@@ -198,7 +203,11 @@ export async function readSqlServerGrowthCapture(
       .slice(0, MAX_GROWTH_CAPTURE_TABLES)
       .map(fingerprintFromRow)
       .filter((fingerprint): fingerprint is DatabaseGrowthTableFingerprint => fingerprint !== null);
-    if (schemaTruncated) {
+    if (diagnostics.summary.tableCount === null || diagnostics.summary.tableCount !== tableFingerprints.length) {
+      schemaTruncated = true;
+      limitations.push("Full schema fingerprint coverage could not be verified against the visible table count.");
+    }
+    if (result.truncated || result.rows.length > MAX_GROWTH_CAPTURE_TABLES) {
       limitations.push(`Column/index schema capture was limited to ${MAX_GROWTH_CAPTURE_TABLES.toLocaleString('en-US')} user tables.`);
     }
   } catch {
@@ -208,6 +217,7 @@ export async function readSqlServerGrowthCapture(
 
   return {
     captureVersion: 2,
+    measurementVersion: 1,
     database: diagnostics.database,
     capturedAt: diagnostics.capturedAt,
     summary: diagnostics.summary,

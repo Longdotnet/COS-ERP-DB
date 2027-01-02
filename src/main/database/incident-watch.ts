@@ -17,6 +17,7 @@ interface WatchState {
   generation: number;
   timer: Timer | null;
   inFlight: Promise<void> | null;
+  controller: AbortController | null;
   startedAt: string | null;
   lastCheckedAt: string | null;
   lastCapturedAt: string | null;
@@ -28,7 +29,7 @@ interface WatchState {
 }
 
 export interface IncidentWatchDependencies {
-  diagnose(connection: string): Promise<DatabaseIncidentSnapshot>;
+  diagnose(connection: string, options?: {signal?: AbortSignal}): Promise<DatabaseIncidentSnapshot>;
   save(snapshot: DatabaseIncidentSnapshot): Promise<DatabaseIncidentHistoryResult>;
   now(): number;
   schedule(run: () => void, delayMs: number): Timer;
@@ -96,6 +97,7 @@ export class IncidentWatchController {
         generation: 0,
         timer: null,
         inFlight: null,
+        controller: null,
         startedAt: null,
         lastCheckedAt: null,
         lastCapturedAt: null,
@@ -153,6 +155,7 @@ export class IncidentWatchController {
     state.generation += 1;
     if (state.timer) this.dependencies.cancel(state.timer);
     state.timer = null;
+    state.controller?.abort();
     return this.statusOf(state);
   }
 
@@ -166,6 +169,7 @@ export class IncidentWatchController {
 
   async pollNow(connection: string): Promise<DatabaseIncidentWatchStatus> {
     const state = this.state(connection);
+    if(state.inFlight){await state.inFlight;return this.statusOf(state);}
     const run = this.poll(state, state.generation);
     state.inFlight = run;
     try {
@@ -181,6 +185,7 @@ export class IncidentWatchController {
     const generation = state.generation;
     state.timer = this.dependencies.schedule(() => {
       state.timer = null;
+      if(state.inFlight){void state.inFlight.finally(()=>{if(state.watching&&state.generation===generation)this.schedule(state,this.intervalMs);});return;}
       const run = this.poll(state, generation);
       state.inFlight = run;
       void run.finally(() => {
@@ -192,8 +197,9 @@ export class IncidentWatchController {
 
   private async poll(state: WatchState, generation: number): Promise<void> {
     if (!state.watching || state.generation !== generation) return;
+    const controller=new AbortController();state.controller=controller;
     try {
-      const snapshot = await this.dependencies.diagnose(state.connection);
+      const snapshot = await this.dependencies.diagnose(state.connection,{signal:controller.signal});
       const checkedMs = this.dependencies.now();
       if (!state.watching || state.generation !== generation) return;
       state.lastCheckedAt = iso(checkedMs);
@@ -217,7 +223,7 @@ export class IncidentWatchController {
       if (!state.watching || state.generation !== generation) return;
       state.lastCheckedAt = iso(this.dependencies.now());
       state.lastError = error instanceof Error ? error.message : String(error);
-    }
+    } finally { if(state.controller===controller)state.controller=null; }
   }
 }
 

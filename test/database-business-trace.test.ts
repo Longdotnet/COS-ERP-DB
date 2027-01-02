@@ -75,3 +75,13 @@ it('does not guess a connection or combine evidence from a changing database', a
   });
   await expect(investigateBusinessObject({ connection: 'noibo', search: 'sp_GetHopDong' }, moved)).rejects.toThrow('identity changed');
 });
+
+it('rejects a wrong returned connection on the first result, before combining evidence',async()=>{
+  const execute=vi.fn(async (_:DatabaseActionInput):Promise<DatabaseQueryOutput>=>({action:'query',connection:'wrong',database:'wrong',columns:[],rows:[],rowCount:0,elapsedMs:1,truncated:false}));
+  await expect(investigateBusinessObject({connection:'noibo',search:'Ma_Ct'},execute)).rejects.toThrow('identity changed');expect(execute).toHaveBeenCalledTimes(1);
+});
+it('returns completed evidence and marks unchecked stages partial after a later query error',async()=>{
+ const execute=fixture(sql=>{if(sql.includes('FROM sys.tables'))return catalog('L00REPORT',['Report_Id','SqlProc']);if(sql.includes('FROM dbo.[L00REPORT]'))return [{Report_Id:'TEST',SqlProc:'sp_Test'}];throw new Error('DATABASE_BUSY');});
+ const result=await investigateBusinessObject({connection:'noibo',search:'TEST'},execute);
+ expect(result.truncated).toBe(true);expect(result.completedQueries).toBe(2);expect(result.metadata).toHaveLength(1);expect(result.objects).toEqual([]);expect(result.limitations.some(x=>x.includes('Partial trace stopped at SQL objects'))).toBe(true);
+});

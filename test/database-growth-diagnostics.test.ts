@@ -81,6 +81,9 @@ describe('database growth diagnostics', () => {
 
     expect(diagnostics.summary).toMatchObject({ totalMb: 2000, dataMb: 900, logMb: 1100, tableCount: 40 });
     expect(diagnostics.log.available).toBe(false);
+    expect(diagnostics.summary.logUsedMb).toBeNull();
+    expect(diagnostics.summary.logUsedPercent).toBeNull();
+    expect(diagnostics.log.freeMb).toBeNull();
     expect(diagnostics.log.stateAvailable).toBe(false);
     expect(diagnostics.tableStorageAvailable).toBe(false);
     expect(diagnostics.limitations.join(' ')).toMatch(/unavailable|permission/i);
@@ -146,4 +149,29 @@ describe('database growth diagnostics', () => {
     expect(ids).not.toContain('log-nearly-full');
     expect(ids).not.toContain('log-high-use');
   });
+  it('reports unavailable file usage, empty DMV result and missing table count as null, not healthy', async () => {
+    const query = vi.fn(async (_connection: SqlServerConnection, sql: string): Promise<SqlServerQueryResult> => {
+      if (sql.includes('FROM sys.database_files')) return result([
+        { logical_name: 'ERP', type_desc: 'ROWS', size_mb: 500, used_mb: null, growth: 12800, is_percent_growth: false },
+        { logical_name: 'ERP_log', type_desc: 'LOG', size_mb: 100, used_mb: null, growth: 12800, is_percent_growth: false }
+      ]);
+      return result([]);
+    });
+    const diagnostics = await readSqlServerGrowthDiagnostics(connection, {}, query);
+    expect(diagnostics.summary).toMatchObject({ totalMb: 600, dataUsedMb: null, logUsedMb: null, logUsedPercent: null, tableCount: null });
+    expect(diagnostics.log.available).toBe(false);
+    expect(diagnostics.log.stateAvailable).toBe(false);
+    expect(diagnostics.findings.map(f => f.id)).toContain('storage-evidence-incomplete');
+    expect(diagnostics.findings.map(f => f.id)).not.toContain('no-current-anomaly');
+  });
+
+  it('does not present truncated file metadata as total allocation', async () => {
+    const query = vi.fn(async (_connection: SqlServerConnection, sql: string): Promise<SqlServerQueryResult> =>
+      sql.includes('FROM sys.database_files') ? {
+        ...result([{ logical_name: 'ERP', type_desc: 'ROWS', size_mb: 100, used_mb: 40, growth: 12800 }]),
+        truncated: true
+      } : result([]));
+    await expect(readSqlServerGrowthDiagnostics(connection, {}, query)).rejects.toThrow(/metadata is incomplete/);
+  });
+
 });

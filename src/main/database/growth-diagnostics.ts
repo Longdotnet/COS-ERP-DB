@@ -14,6 +14,10 @@ import {
 
 const DIAGNOSTIC_ROWS = 64;
 const DIAGNOSTIC_BYTES = 512_000;
+export const GROWTH_LOG_WARNING_PERCENT = 75;
+export const GROWTH_LOG_CRITICAL_PERCENT = 90;
+export const GROWTH_DATA_WARNING_PERCENT = 90;
+export const GROWTH_DATA_CRITICAL_PERCENT = 95;
 
 type DiagnosticQuery = (
   connection: SqlServerConnection,
@@ -78,6 +82,13 @@ function numberValue(row: Record<string, unknown> | undefined, key: string, fall
   return fallback;
 }
 
+function nullableNumber(row: Record<string, unknown> | undefined, key: string): number | null {
+  const value = row?.[key];
+  if (typeof value !== "number" && !(typeof value === "string" && value.trim())) return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+}
+
 function stringValue(row: Record<string, unknown> | undefined, key: string, fallback = ''): string {
   const value = row?.[key];
   return typeof value === 'string' ? value : fallback;
@@ -106,15 +117,15 @@ function buildFindings(
   const add = (finding: DatabaseGrowthFinding) => findings.push(finding);
   const logShare = summary.totalMb > 0 ? summary.logMb / summary.totalMb : 0;
 
-  if (log.available && log.usedPercent >= 90) {
+  if (log.usedPercent !== null && log.usedPercent >= GROWTH_LOG_CRITICAL_PERCENT) {
     add({
       id: 'log-nearly-full',
       severity: 'high',
       title: 'Transaction log is nearly full',
-      detail: `${round(log.usedPercent)}% of the transaction log is currently used (${round(log.usedMb)} MB of ${round(log.totalMb)} MB).`,
+      detail: `${round(log.usedPercent)}% of the transaction log is currently used (${round(log.usedMb!)} MB of ${round(log.totalMb)} MB).`,
       nextAction: 'Check log reuse wait, active transactions and the transaction-log backup schedule before looking for oversized business tables.'
     });
-  } else if (log.available && log.usedPercent >= 75) {
+  } else if (log.usedPercent !== null && log.usedPercent >= GROWTH_LOG_WARNING_PERCENT) {
     add({
       id: 'log-high-use',
       severity: 'medium',
@@ -160,19 +171,19 @@ function buildFindings(
     });
   }
 
-  const dataFreeMb = Math.max(0, summary.dataMb - summary.dataUsedMb);
-  const dataUsedPercent = summary.dataMb > 0 ? summary.dataUsedMb / summary.dataMb * 100 : 0;
-  if (summary.dataMb >= 128 && dataUsedPercent >= 90) {
+  const dataFreeMb = summary.dataUsedMb === null ? null : Math.max(0, summary.dataMb - summary.dataUsedMb);
+  const dataUsedPercent = summary.dataUsedMb !== null && summary.dataMb > 0 ? summary.dataUsedMb / summary.dataMb * 100 : null;
+  if (summary.dataMb >= 128 && dataUsedPercent !== null && dataUsedPercent >= GROWTH_DATA_WARNING_PERCENT) {
     add({
       id: 'data-files-nearly-full',
-      severity: dataUsedPercent >= 95 ? 'high' : 'medium',
+      severity: dataUsedPercent >= GROWTH_DATA_CRITICAL_PERCENT ? 'high' : 'medium',
       title: 'Data files have little free space left',
-      detail: `${round(dataUsedPercent)}% of allocated data-file space is currently used (${round(summary.dataUsedMb)} MB of ${round(summary.dataMb)} MB).`,
+      detail: `${round(dataUsedPercent)}% of allocated data-file space is currently used (${round(summary.dataUsedMb!)} MB of ${round(summary.dataMb)} MB).`,
       nextAction: 'Check which tables are consuming the used space and verify data-file autogrowth before the next ERP batch or import needs more pages.'
     });
   }
 
-  if (summary.dataMb >= 256 && dataFreeMb / summary.dataMb >= 0.3) {
+  if (summary.dataMb >= 256 && dataFreeMb !== null && dataFreeMb / summary.dataMb >= 0.3) {
     add({
       id: 'data-free-space',
       severity: 'low',
@@ -182,7 +193,7 @@ function buildFindings(
     });
   }
 
-  if (log.available && summary.logMb >= 512 && logShare >= 0.5 && log.usedPercent <= 25) {
+  if (log.usedPercent !== null && summary.logMb >= 512 && logShare >= 0.5 && log.usedPercent <= 25) {
     add({
       id: 'log-large-mostly-free',
       severity: logShare >= 0.75 && summary.logMb >= 1024 ? 'medium' : 'low',
@@ -285,17 +296,17 @@ function buildFindings(
     });
   }
 
-  if (tableStorageAvailable && summary.dataUsedMb >= 128 && tables.length >= 2) {
+  if (tableStorageAvailable && summary.dataUsedMb !== null && summary.dataUsedMb >= 128 && tables.length >= 2) {
     const topThree = tables.slice(0, 3);
-    const topThreeMb = topThree.reduce((sum, table) => sum + table.reservedMb, 0);
+    const topThreeMb = topThree.reduce((sum, table) => sum + table.usedMb, 0);
     const concentration = topThreeMb / Math.max(summary.dataUsedMb, 0.01);
-    const largestShare = tables[0]!.reservedMb / Math.max(summary.dataUsedMb, 0.01);
+    const largestShare = tables[0]!.usedMb / Math.max(summary.dataUsedMb, 0.01);
     if (concentration >= 0.6 && largestShare < 0.5) {
       add({
         id: 'top-tables-concentrated',
         severity: concentration >= 0.8 ? 'medium' : 'low',
         title: 'A small group of tables holds most used data space',
-        detail: `The top ${topThree.length} tables reserve ${round(topThreeMb)} MB, about ${round(concentration * 100)}% of currently used data-file space.`,
+        detail: `The top ${topThree.length} tables use ${round(topThreeMb)} MB, about ${round(concentration * 100)}% of currently used data-file space.`,
         nextAction: 'Drill into these tables together and compare their date columns, cleanup rules and insert paths; growth may be spread across one ERP workflow rather than one table.'
       });
     }
@@ -314,11 +325,12 @@ function buildFindings(
   }
 
   if (findings.length === 0) {
+    const incomplete = summary.dataUsedMb === null || log.usedPercent === null || !log.stateAvailable || !tableStorageAvailable || summary.tableCount === null;
     add({
-      id: 'no-current-anomaly',
+      id: incomplete ? 'storage-evidence-incomplete' : 'no-current-anomaly',
       severity: 'low',
-      title: 'No obvious current-state storage anomaly detected',
-      detail: 'Current file, log and largest-table ratios do not cross the dashboard alert thresholds.',
+      title: incomplete ? 'Storage health could not be fully measured' : 'No obvious current-state storage anomaly detected',
+      detail: incomplete ? 'One or more metadata measures are unavailable. Do not interpret missing data as healthy.' : 'Current file, log and largest-table ratios do not cross the dashboard alert thresholds.',
       nextAction: 'Capture a baseline and compare it with an older backup or future snapshot to identify which object is actually growing over time.'
     });
   }
@@ -365,21 +377,31 @@ export async function readSqlServerGrowthDiagnostics(
 
   if (filesSettled.status === 'rejected') throw filesSettled.reason;
   const filesResult = filesSettled.value;
+  if (filesResult.truncated || filesResult.rows.length === 0) throw new Error("Database-file metadata is incomplete or unavailable; total allocation cannot be measured.");
+  if (filesResult.rows.some(row => !["ROWS", "LOG"].includes(stringValue(row, "type_desc")) || nullableNumber(row, "size_mb") === null)) throw new Error("Unsupported or incomplete database-file metadata; data/log allocation cannot be measured accurately.");
   const logResult = logSettled.status === 'fulfilled' ? logSettled.value : null;
   const stateResult = stateSettled.status === 'fulfilled' ? stateSettled.value : null;
   const tablesResult = tablesSettled.status === 'fulfilled' ? tablesSettled.value : null;
   const countResult = countSettled.status === 'fulfilled' ? countSettled.value : null;
   const limitations: string[] = [];
-  if (!logResult) limitations.push('Transaction-log usage details are unavailable for this login. Grant the SQL Server metadata permission required by sys.dm_db_log_space_usage to see used percentage and backup pressure.');
-  if (!stateResult) limitations.push('Recovery model and log reuse wait are unavailable for this login.');
-  if (!tablesResult) limitations.push('Per-table storage details are unavailable for this login. The dashboard can still separate allocated data files from log files.');
-  if (!countResult) limitations.push('User-table count is unavailable for this login.');
+  const logRow = logResult?.rows[0];
+  const reportedLogMb = nullableNumber(logRow, 'total_log_mb');
+  const rawLogUsedMb = nullableNumber(logRow, 'used_log_mb');
+  const rawLogUsedPercent = nullableNumber(logRow, 'used_log_percent');
+  const logAvailable = Boolean(logResult && !logResult.truncated && reportedLogMb !== null && reportedLogMb > 0 && rawLogUsedMb !== null && rawLogUsedPercent !== null);
+  const stateRow = stateResult?.rows[0];
+  const stateAvailable = Boolean(stateResult && !stateResult.truncated && stringValue(stateRow, 'recovery_model_desc') && stringValue(stateRow, 'log_reuse_wait_desc'));
+  const tableCount = countResult?.truncated ? null : nullableNumber(countResult?.rows[0], 'table_count');
+  const tableStorageAvailable = Boolean(tablesResult && !tablesResult.truncated && (tablesResult.rows.length > 0 || tableCount === 0));
+  if (!logAvailable) limitations.push('Transaction-log usage details are unavailable for this login. Grant the SQL Server metadata permission required by sys.dm_db_log_space_usage to see used percentage and backup pressure.');
+  if (!stateAvailable) limitations.push('Recovery model and log reuse wait are unavailable for this login.');
+  if (!tableStorageAvailable) limitations.push('Per-table storage details are unavailable for this login. The dashboard can still separate allocated data files from log files.');
+  if (tableCount === null) limitations.push('User-table count is unavailable for this login.');
 
   const files: DatabaseGrowthFileSummary[] = filesResult.rows.map(row => {
     const type = stringValue(row, 'type_desc') === 'LOG' ? 'log' as const : 'data' as const;
     const sizeMb = numberValue(row, 'size_mb');
-    const rawUsed = row.used_mb;
-    const usedMb = typeof rawUsed === 'number' || typeof rawUsed === 'string' ? numberValue(row, 'used_mb') : null;
+    const usedMb = nullableNumber(row, 'used_mb');
     const rawGrowth = numberValue(row, 'growth');
     const percentGrowth = row.is_percent_growth === true || row.is_percent_growth === 1;
     return {
@@ -396,14 +418,11 @@ export async function readSqlServerGrowthDiagnostics(
   const dataFiles = files.filter(file => file.type === 'data');
   const logFiles = files.filter(file => file.type === 'log');
   const dataMb = dataFiles.reduce((sum, file) => sum + file.sizeMb, 0);
-  const dataUsedMb = dataFiles.reduce((sum, file) => sum + (file.usedMb ?? 0), 0);
-  const allocatedLogMb = logFiles.reduce((sum, file) => sum + file.sizeMb, 0);
-  const logRow = logResult?.rows[0];
-  const reportedLogMb = numberValue(logRow, 'total_log_mb', allocatedLogMb);
-  const logMb = reportedLogMb > 0 ? reportedLogMb : allocatedLogMb;
-  const logUsedMb = numberValue(logRow, 'used_log_mb');
-  const logUsedPercent = numberValue(logRow, 'used_log_percent', logMb > 0 ? logUsedMb / logMb * 100 : 0);
-  const stateRow = stateResult?.rows[0];
+  const dataUsedMb = dataFiles.some(file => file.usedMb === null) ? null : dataFiles.reduce((sum, file) => sum + file.usedMb!, 0);
+  if (dataUsedMb === null) limitations.push('Data-file used space could not be measured for every data file.');
+  const logMb = logFiles.reduce((sum, file) => sum + file.sizeMb, 0);
+  const logUsedMb = logAvailable ? rawLogUsedMb : null;
+  const logUsedPercent = logAvailable ? rawLogUsedPercent : null;
 
   const largestTables: DatabaseGrowthTableSummary[] = (tablesResult?.rows ?? []).map(row => ({
     objectId: Math.round(numberValue(row, 'object_id')),
@@ -420,25 +439,22 @@ export async function readSqlServerGrowthDiagnostics(
     totalMb: round(dataMb + logMb),
     dataMb: round(dataMb),
     logMb: round(logMb),
-    dataUsedMb: round(dataUsedMb),
-    logUsedMb: round(logUsedMb),
-    logUsedPercent: round(logUsedPercent),
-    tableCount: Math.max(0, Math.round(numberValue(countResult?.rows[0], 'table_count')))
+    dataUsedMb: dataUsedMb === null ? null : round(dataUsedMb),
+    logUsedMb: logUsedMb === null ? null : round(logUsedMb),
+    logUsedPercent: logUsedPercent === null ? null : round(logUsedPercent),
+    tableCount: tableCount === null ? null : Math.round(tableCount)
   };
   const log = {
-    available: Boolean(logResult),
-    stateAvailable: Boolean(stateResult),
+    available: logAvailable,
+    stateAvailable,
     recoveryModel: stringValue(stateRow, 'recovery_model_desc', 'UNKNOWN'),
     reuseWait: stringValue(stateRow, 'log_reuse_wait_desc', 'UNKNOWN'),
-    totalMb: round(logMb),
-    usedMb: round(logUsedMb),
-    freeMb: round(Math.max(0, logMb - logUsedMb)),
-    usedPercent: round(logUsedPercent),
-    sinceLastBackupMb: logRow?.since_last_backup_mb === null || logRow?.since_last_backup_mb === undefined
-      ? null
-      : round(numberValue(logRow, 'since_last_backup_mb'))
+    totalMb: round(logAvailable ? reportedLogMb! : logMb),
+    usedMb: logUsedMb === null ? null : round(logUsedMb),
+    freeMb: logUsedMb === null ? null : round(Math.max(0, reportedLogMb! - logUsedMb)),
+    usedPercent: logUsedPercent === null ? null : round(logUsedPercent),
+    sinceLastBackupMb: logAvailable && nullableNumber(logRow, 'since_last_backup_mb') !== null ? round(nullableNumber(logRow, 'since_last_backup_mb')!) : null
   };
-  const tableStorageAvailable = Boolean(tablesResult);
   const findings = buildFindings(summary, log, files, largestTables, tableStorageAvailable);
 
   return {

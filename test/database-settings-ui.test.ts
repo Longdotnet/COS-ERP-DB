@@ -300,8 +300,8 @@ it('organizes Database as a workspace and switches its fork UI between English a
   initDatabaseSettings();
   await tick();
 
-  expect(document.querySelector('.database-workspace-header h2')!.textContent).toBe('Database Workspace');
-  expect((document.querySelector('[data-database-workspace-view="investigate"]') as HTMLElement).hidden).toBe(false);
+  expect(document.querySelector('.database-workspace-header h2')!.textContent).toBe('Database control center');
+  expect((document.querySelector('[data-database-workspace-view="overview"]') as HTMLElement).hidden).toBe(false);
   expect((document.querySelector('[data-database-workspace-view="connections"]') as HTMLElement).hidden).toBe(true);
 
   (document.querySelector('[data-database-view="connections"]') as HTMLButtonElement).click();
@@ -311,14 +311,16 @@ it('organizes Database as a workspace and switches its fork UI between English a
   const vietnamese = document.querySelector<HTMLButtonElement>('[data-database-language="vi"]')!;
   vietnamese.click();
   expect(vietnamese.getAttribute('aria-pressed')).toBe('true');
-  expect(document.querySelector('.database-workspace-header h2')!.textContent).toBe('Không gian cơ sở dữ liệu');
-  expect(document.querySelector('[data-database-view="connections"]')!.textContent).toBe('Kết nối');
-  expect(document.querySelector('.database-investigator-head h2')!.textContent).toBe('Điều tra database');
+  expect(document.querySelector('.database-workspace-header h2')!.textContent).toBe('Trung tâm cơ sở dữ liệu');
+  expect(document.querySelector('[data-database-view="connections"]')!.textContent).toContain('Kết nối');
+  expect(document.querySelector('.database-investigator-head h2')!.textContent).toBe('Kiểm tra sự cố database');
 });
 
 it('searches one ERP field and uses the Analyze menu for data, SQL and C#/WinForms evidence', async () => {
   const { initDatabaseSettings } = await import('../src/cos-erp-db/renderer/database-settings.js');
   initDatabaseSettings();
+  await tick();
+  (document.querySelector('[data-database-view="investigate"]') as HTMLButtonElement).click();
   await tick();
 
   (document.querySelector('[data-investigator-tab="column"]') as HTMLButtonElement).click();
@@ -327,7 +329,7 @@ it('searches one ERP field and uses the Analyze menu for data, SQL and C#/WinFor
   search.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
   await tick();
 
-  expect(api.searchDatabaseColumns).toHaveBeenCalledWith('linkq-test', 'Ma_UvTd');
+  expect(api.searchDatabaseColumns).toHaveBeenCalledWith('linkq-test', 'Ma_UvTd', expect.any(String));
   const match = document.querySelector<HTMLButtonElement>('.database-column-result')!;
   expect(match.textContent).toContain('dbo.L09TDDMUNGVIEN.Ma_UvTd');
   expect(match.textContent).toContain('varchar(20)');
@@ -336,14 +338,14 @@ it('searches one ERP field and uses the Analyze menu for data, SQL and C#/WinFor
   const profile = document.querySelector<HTMLButtonElement>('[data-db-label="Profile data"]')!;
   profile.click();
   await tick();
-  expect(api.profileDatabaseColumn).toHaveBeenCalledWith({ connection: 'linkq-test', objectId: 42, column: 'Ma_UvTd' });
+  expect(api.profileDatabaseColumn).toHaveBeenCalledWith({ connection: 'linkq-test', objectId: 42, column: 'Ma_UvTd' }, expect.any(String));
   expect(document.querySelector('.database-investigator-grid')!.textContent).toContain('755');
   expect(document.querySelector('.database-investigator-grid')!.textContent).toContain('741');
 
   const findConsumers = document.querySelector<HTMLButtonElement>('[data-db-label="Find SQL consumers"]')!;
   findConsumers.click();
   await tick();
-  expect(api.readDatabaseFieldConsumers).toHaveBeenCalledWith({ connection: 'linkq-test', objectId: 42, column: 'Ma_UvTd' });
+  expect(api.readDatabaseFieldConsumers).toHaveBeenCalledWith({ connection: 'linkq-test', objectId: 42, column: 'Ma_UvTd' }, expect.any(String));
   const consumerTable = [...document.querySelectorAll<HTMLElement>('.database-investigator-table')]
     .find(node => node.textContent?.includes('dbo.Sp_LoadUngVien'))!;
   expect(consumerTable.textContent).toContain('dbo.Sp_LoadUngVien');
@@ -354,13 +356,15 @@ it('searches one ERP field and uses the Analyze menu for data, SQL and C#/WinFor
   const trace = document.querySelector<HTMLButtonElement>('[data-db-label="Trace C#/WinForms"]')!;
   trace.click();
   await tick();
-  expect(api.traceDatabaseSource).toHaveBeenCalledWith({ connection: 'linkq-test', objectId: 42, column: 'Ma_UvTd', sourceRoot: '/src-net10-1.0.0' });
+  expect(api.traceDatabaseSource).toHaveBeenCalledWith({ connection: 'linkq-test', objectId: 42, column: 'Ma_UvTd', sourceRoot: '/src-net10-1.0.0' }, expect.any(String));
   expect(document.querySelector('.database-source-preview')!.textContent).toContain('DataBindings.Add');
 });
 
 it('offers one Tools menu that jumps directly to the V2 investigators', async () => {
   const { initDatabaseSettings } = await import('../src/cos-erp-db/renderer/database-settings.js');
   initDatabaseSettings();
+  await tick();
+  (document.querySelector('[data-database-view="investigate"]') as HTMLButtonElement).click();
   await tick();
 
   const tools = document.querySelector<HTMLDetailsElement>('.database-investigator-more')!;
@@ -397,12 +401,14 @@ it('renders Procedure and View differences as readable baseline-current code car
   const { initDatabaseSettings } = await import('../src/cos-erp-db/renderer/database-settings.js');
   initDatabaseSettings();
   await tick();
+  (document.querySelector('[data-database-view="investigate"]') as HTMLButtonElement).click();
+  await tick();
 
   document.querySelector<HTMLButtonElement>('[data-db-label="Procedure & View Compare"]')!.click();
   document.querySelector<HTMLButtonElement>('.database-schema-controls .is-primary')!.click();
   await tick();
 
-  expect(api.compareDatabaseSchemas).toHaveBeenCalledWith({ baselineConnection: 'linkq-old', currentConnection: 'linkq-test' });
+  expect(api.compareDatabaseSchemas).toHaveBeenCalledWith({ baselineConnection: 'linkq-old', currentConnection: 'linkq-test' }, expect.any(String));
   const card = document.querySelector<HTMLElement>('.database-code-diff-card')!;
   expect(card.textContent).toContain('dbo.Sp_GetUngVien');
   expect(card.textContent).toContain('Procedure changed');
@@ -575,6 +581,8 @@ it('shows saved Incident Snapshot session evidence as a blocking tree and keeps 
   const { initDatabaseSettings } = await import('../src/cos-erp-db/renderer/database-settings.js');
   initDatabaseSettings();
   await tick();
+  (document.querySelector('[data-database-view="investigate"]') as HTMLButtonElement).click();
+  await tick();
 
   const loadHistory = [...document.querySelectorAll<HTMLButtonElement>('.database-investigator-actions .btn')]
     .find(node => node.textContent === 'Load history')!;
@@ -607,7 +615,7 @@ it('shows saved Incident Snapshot session evidence as a blocking tree and keeps 
     connection: 'linkq-test',
     sql: 'UPDATE dbo.L09TDDMUNGVIEN SET Ten_UvTd = @name WHERE Ma_UvTd = @id',
     sourceRoot: '/src-net10-1.0.0'
-  });
+  },expect.any(String));
   const cause = document.querySelector<HTMLElement>('.database-incident-cause')!;
   expect(cause.textContent).toContain('ERP Cause Trace · Session 51');
   expect(cause.textContent).toContain('dbo.L09TDDMUNGVIEN.Ten_UvTd');
@@ -630,6 +638,8 @@ it('starts and stops Incident Black Box watch and can clear local incident histo
   vi.spyOn(window, 'confirm').mockReturnValue(true);
   const { initDatabaseSettings } = await import('../src/cos-erp-db/renderer/database-settings.js');
   initDatabaseSettings();
+  await tick();
+  (document.querySelector('[data-database-view="investigate"]') as HTMLButtonElement).click();
   await tick();
   await tick();
 
@@ -738,13 +748,15 @@ it('loads diagnostics-worker server history and renders its sessions with the sa
   const { initDatabaseSettings } = await import('../src/cos-erp-db/renderer/database-settings.js');
   initDatabaseSettings();
   await tick();
+  (document.querySelector('[data-database-view="investigate"]') as HTMLButtonElement).click();
+  await tick();
 
   const loadServer = [...document.querySelectorAll<HTMLButtonElement>('.database-investigator-actions .btn')]
     .find(node => node.textContent === 'Load server history')!;
   loadServer.click();
   await tick();
 
-  expect(api.readDatabaseServerIncidentHistory).toHaveBeenCalledWith('linkq-test');
+  expect(api.readDatabaseServerIncidentHistory).toHaveBeenCalledWith('linkq-test',expect.any(String));
   const history = document.querySelector<HTMLElement>('.database-server-history')!;
   expect(history.textContent).toContain('#901');
   expect(history.textContent).toContain('SQL-ERP-01');
@@ -765,10 +777,12 @@ it('keeps saved SQL Server connections visible while creating a new one', async 
   const saved = document.querySelector<HTMLButtonElement>('.database-profile-card[data-profile-id="linkq-test"]')!;
   expect(saved).toBeTruthy();
   expect(saved.textContent).toContain('LinkQ Test');
-  expect(saved.textContent).toContain('linkqwin.linkq.vn,2027 · L80LINKQ.TEST');
+  expect(saved.textContent).toContain('L80LINKQ.TEST');
+  expect(saved.closest('.database-profile-group')?.querySelector('summary')?.textContent).toContain('linkqwin.linkq.vn,2027');
   expect(saved.textContent).toContain('Default');
   expect(saved.textContent).toContain('Read-only');
-  expect(saved.textContent).toContain('Password saved');
+  expect(saved.textContent).toContain('Credentials available');
+  expect(saved.textContent).toContain('Connection not tested');
   expect(saved.getAttribute('aria-pressed')).toBe('true');
   expect(saved.querySelector('.database-profile-badge.is-default')).toBeTruthy();
   expect(saved.querySelector('.database-profile-badge.is-read-only')).toBeTruthy();
@@ -1388,3 +1402,11 @@ it('loads programmable-object DDL first and fetches dependencies only when that 
 
 
 
+
+it('native SSMS-linked profile does not display missing-password state or require saving before connection test', async()=>{
+ const old=state.settings.connections[0]!;const profile={...old,authentication:{type:'ssms' as const,user:'long',reference:{sourceRelativePath:'demo/RegSrvr.xml',sourceSha256:'a'.repeat(64),groupPath:['DatabaseEngineServerGroup','Demo'],name:'Demo native',server:old.server,port:old.port,authentication:'sql' as const,username:'long',encrypt:old.encrypt,trustServerCertificate:old.trustServerCertificate}}};state.settings.connections=[profile];state.passwordStored[profile.id]=false;
+ api.testDatabaseConnection!.mockImplementation(()=>reply({connection:profile.id,database:profile.database,elapsedMs:12}));const {initDatabaseSettings}=await import('../src/cos-erp-db/renderer/database-settings.js');initDatabaseSettings();await tick();
+ const editor=document.getElementById('databaseEditor')!;expect(editor.classList.contains('is-ssms-native')).toBe(true);expect((document.getElementById('databasePassword') as HTMLInputElement).disabled).toBe(true);expect(document.getElementById('databasePasswordState')?.textContent).toContain('COS stores no password');expect(document.querySelector('.database-profile-card')?.textContent).toContain('SSMS linked');expect(api.testDatabaseConnection).not.toHaveBeenCalled();
+ document.getElementById('databaseTest')!.click();await tick();expect(api.testDatabaseConnection).toHaveBeenCalledWith(profile.id);expect(api.saveDatabaseProfile).not.toHaveBeenCalled();
+ api.saveDatabaseProfile!.mockImplementation(()=>reply({profileId:profile.id,state}));document.getElementById('databaseSave')!.click();await tick();expect(api.saveDatabaseProfile).toHaveBeenCalledWith(expect.objectContaining({id:profile.id,authentication:profile.authentication,server:profile.server,database:profile.database}),undefined);expect(api.saveDatabaseProfile!.mock.calls[0]?.[0]).not.toHaveProperty('provider');
+});

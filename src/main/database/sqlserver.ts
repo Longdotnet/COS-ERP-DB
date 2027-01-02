@@ -1,5 +1,9 @@
 import { ConnectionPool, type config as MsSqlConfig, type IColumnMetadata } from 'mssql';
 import { createHash } from 'node:crypto';
+import type { SsmsNativeReference } from '../../shared/database.js';
+import { assertReadOnlySql } from './read-only-sql.js';
+import { querySsmsNativeDatabase } from './ssms-native/broker.js';
+import { runDatabaseOperation, withDatabaseEndpointSlot, blockDatabaseEndpoint } from './operation.js';
 
 const DEFAULT_CONNECTION_TIMEOUT_MS = 10_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
@@ -9,7 +13,8 @@ export const SQL_SERVER_POOL_IDLE_MS = 60_000;
 
 export type SqlServerAuthentication =
   | { type: 'sql'; user: string; password: string }
-  | { type: 'ntlm'; user: string; password: string; domain: string };
+  | { type: 'ntlm'; user: string; password: string; domain: string }
+  | { type: 'ssms'; reference: SsmsNativeReference; database: string; password?: never };
 
 export interface SqlServerConnection {
   server: string;
@@ -135,8 +140,8 @@ function scheduleSharedPoolClose(key: string, entry: SharedPoolEntry): void {
 
 async function acquireSharedPool(
   factory: SqlServerPoolFactory,
-  config: MsSqlConfig
-): Promise<{ pool: DriverPool; release: () => void }> {
+  config: MsSqlConfig, signal?: AbortSignal
+): Promise<{ pool: DriverPool; release: () => void; invalidate: () => void }> {
   if (sqlServerPoolsClosing) throw new Error('SQL Server pools are shutting down');
   const key = poolKey(factory, config);
   let entry = sharedPools.get(key);
@@ -166,14 +171,17 @@ async function acquireSharedPool(
   entry.active += 1;
   try {
     await entry.connect;
+    if(signal?.aborted) throw abortError();
     if (sqlServerPoolsClosing) throw new Error('SQL Server pools are shutting down');
   } catch (error) {
     entry.active = Math.max(0, entry.active - 1);
+    if(signal?.aborted) scheduleSharedPoolClose(key, entry);
     throw error;
   }
   let released = false;
   return {
     pool: entry.pool,
+    invalidate: () => { void closeSharedPool(key, entry!).catch(() => undefined); },
     release: () => {
       if (released) return;
       released = true;
@@ -289,8 +297,9 @@ function streamQuery(
     let stoppingForLimit = false;
     let stoppingForAbort = false;
     let settled = false;
+    let cancelTimer: ReturnType<typeof setTimeout> | undefined;
 
-    const cleanup = () => options.signal?.removeEventListener('abort', onAbort);
+    const cleanup = () => { if(cancelTimer) clearTimeout(cancelTimer); options.signal?.removeEventListener('abort', onAbort); };
     const finish = () => {
       if (settled) return;
       settled = true;
@@ -322,6 +331,7 @@ function streamQuery(
         stoppingForAbort = true;
       }
       try {
+        cancelTimer=setTimeout(()=>fail(Object.assign(new Error('DATABASE_CANCEL_TIMEOUT: SQL driver did not acknowledge cancellation.'),{code:'DATABASE_CANCEL_TIMEOUT'})),2_000);cancelTimer.unref?.();
         request.cancel();
       } catch (error) {
         fail(error);
@@ -391,6 +401,7 @@ export function sqlServerDriverConfig(connection: SqlServerConnection): MsSqlCon
   }
 
   const auth = connection.authentication;
+  if (auth.type === 'ssms') throw new Error('SSMS linked connections use the native local provider.');
   const config: MsSqlConfig = {
     server,
     ...(database ? { database } : {}),
@@ -417,7 +428,7 @@ export function sqlServerDriverConfig(connection: SqlServerConnection): MsSqlCon
 }
 
 /** One connection + one query + guaranteed close: deliberately minimal for the first vertical slice. */
-export async function querySqlServer(
+async function querySqlServerCore(
   connection: SqlServerConnection,
   sql: string,
   poolFactory: SqlServerPoolFactory = defaultPoolFactory,
@@ -429,14 +440,14 @@ export async function querySqlServer(
   const config = sqlServerDriverConfig(connection);
   const startedAt = Date.now();
   const reusePool = options.reusePool ?? poolFactory === defaultPoolFactory;
-  const shared = reusePool ? await acquireSharedPool(poolFactory, config) : null;
+  const shared = reusePool ? await acquireSharedPool(poolFactory, config, options.signal) : null;
   const pool = shared?.pool ?? poolFactory(config);
   let connected = false;
   let primaryError: unknown;
   try {
     if (!shared) {
       await pool.connect();
-      connected = true;
+      connected=true;
     }
     if (options.signal?.aborted) throw abortError();
     const request = pool.request();
@@ -444,6 +455,7 @@ export async function querySqlServer(
     return await streamQuery(request, command, options, startedAt);
   } catch (error) {
     primaryError = error;
+    if(shared && (error as {code?:string})?.code === 'DATABASE_CANCEL_TIMEOUT') shared.invalidate();
     throw error;
   } finally {
     if (shared) {
@@ -459,11 +471,34 @@ export async function querySqlServer(
   }
 }
 
+/** All SQL driver calls share the actual endpoint budget, including investigator calls. */
+export function querySqlServer(connection: SqlServerConnection,sql: string,poolFactory: SqlServerPoolFactory=defaultPoolFactory,options: SqlServerQueryOptions={}):Promise<SqlServerQueryResult>{
+  const endpoint=[connection.server.trim().toLowerCase(),connection.instanceName?.trim().toLowerCase()??'',connection.port??'default'].join('|');
+  return runDatabaseOperation({signal:options.signal},signal=>withDatabaseEndpointSlot(endpoint,signal,async()=>{
+    try {
+      if (connection.authentication.type === 'ssms') {
+        const ref = connection.authentication.reference;
+        if (connection.server !== ref.server || connection.port !== ref.port || connection.instanceName !== ref.instanceName) throw new Error('SSMS linked endpoint changed. Re-select its registration.');
+        const database = nonBlank(connection.database ?? '', 'database');
+        if (database !== connection.authentication.database) throw new Error('SSMS linked database changed. Re-select its registration.');
+        const command = assertReadOnlySql(sql);
+        positiveLimit(options.maxRows, 'maxRows');
+        positiveLimit(options.maxBytes, 'maxBytes');
+        return await querySsmsNativeDatabase(ref, database, command, {...options,signal});
+      }
+      return await querySqlServerCore(connection,sql,poolFactory,{...options,signal});
+    } catch(error) {
+      if((error as {code?:string})?.code==='DATABASE_CANCEL_TIMEOUT')blockDatabaseEndpoint(endpoint);
+      throw error;
+    }
+  }));
+}
+
 /** Cheap real-connection probe used later by setup/UI without needing a separate code path. */
 export async function testSqlServerConnection(
   connection: SqlServerConnection,
-  poolFactory: SqlServerPoolFactory = defaultPoolFactory
+  poolFactory: SqlServerPoolFactory = defaultPoolFactory, options: {signal?:AbortSignal}={}
 ): Promise<{ elapsedMs: number }> {
-  const result = await querySqlServer(connection, 'SELECT 1 AS ok', poolFactory, { maxRows: 1, maxBytes: 4_096 });
+  const result = await querySqlServer(connection, 'SELECT 1 AS ok', poolFactory, { maxRows: 1, maxBytes: 4_096, ...options });
   return { elapsedMs: result.elapsedMs };
 }

@@ -1,8 +1,25 @@
 import type { SecureStorageInfo } from './types.js';
 
+/** Non-secret locator for one exact local, native SSMS Registered Servers entry.
+ * No password/token/connection string is retained. Only the native broker uses it. */
+export interface SsmsNativeReference {
+  sourceRelativePath: string;
+  sourceSha256: string;
+  groupPath: string[];
+  name: string;
+  server: string;
+  port?: number;
+  instanceName?: string;
+  authentication: 'sql' | 'windows';
+  username: string | null;
+  encrypt?: boolean;
+  trustServerCertificate?: boolean;
+}
+
 export type DatabaseAuthenticationSettings =
   | { type: 'sql'; user: string }
-  | { type: 'ntlm'; user: string; domain: string };
+  | { type: 'ntlm'; user: string; domain: string }
+  | { type: 'ssms'; user: string; reference: SsmsNativeReference };
 
 export type DatabaseAccessMode = 'read-only' | 'full-access';
 
@@ -82,10 +99,11 @@ export interface DatabaseGrowthDiagnosticsResult {
     totalMb: number;
     dataMb: number;
     logMb: number;
-    dataUsedMb: number;
-    logUsedMb: number;
-    logUsedPercent: number;
-    tableCount: number;
+    /** Null means unavailable/incomplete, never a measured zero. */
+    dataUsedMb: number | null;
+    logUsedMb: number | null;
+    logUsedPercent: number | null;
+    tableCount: number | null;
   };
   log: {
     available: boolean;
@@ -93,9 +111,9 @@ export interface DatabaseGrowthDiagnosticsResult {
     recoveryModel: string;
     reuseWait: string;
     totalMb: number;
-    usedMb: number;
-    freeMb: number;
-    usedPercent: number;
+    usedMb: number | null;
+    freeMb: number | null;
+    usedPercent: number | null;
     sinceLastBackupMb: number | null;
   };
   files: DatabaseGrowthFileSummary[];
@@ -110,6 +128,8 @@ export interface DatabaseGrowthDiagnosticsResult {
 
 export interface DatabaseGrowthCapture {
   captureVersion: 2;
+  /** Version 1 explicitly represents unmeasured values as null. */
+  measurementVersion?: 1;
   database: string;
   capturedAt: string;
   summary: DatabaseGrowthDiagnosticsResult['summary'];
@@ -123,6 +143,7 @@ export interface DatabaseGrowthCapture {
 
 export interface DatabaseGrowthSnapshotInput {
   captureVersion?: 2;
+  measurementVersion?: 1;
   database: string;
   capturedAt: string;
   summary: DatabaseGrowthDiagnosticsResult['summary'];
@@ -229,16 +250,16 @@ export interface DatabaseGrowthComparisonResult {
   summary: {
     totalAllocatedDeltaMb: number;
     dataAllocatedDeltaMb: number;
-    dataUsedDeltaMb: number;
+    dataUsedDeltaMb: number | null;
     logAllocatedDeltaMb: number;
-    logUsedDeltaMb: number;
-    tableUsedDeltaMb: number;
-    unattributedDataUsedDeltaMb: number;
+    logUsedDeltaMb: number | null;
+    tableUsedDeltaMb: number | null;
+    unattributedDataUsedDeltaMb: number | null;
     attributionPercent: number | null;
-    tableCountDelta: number;
-    addedTableCount: number;
-    removedTableCount: number;
-    schemaChangedTableCount: number;
+    tableCountDelta: number | null;
+    addedTableCount: number | null;
+    removedTableCount: number | null;
+    schemaChangedTableCount: number | null;
   };
   fileDeltas: DatabaseGrowthFileDelta[];
   tableDeltas: DatabaseGrowthTableDelta[];
@@ -427,6 +448,8 @@ export interface DatabaseConnectionProfile {
   encrypt: boolean;
   trustServerCertificate: boolean;
   authentication: DatabaseAuthenticationSettings;
+  /** Explicit non-secret reference to a direct owner with the same endpoints, login and TLS. */
+  credentialProfileId?: string;
 }
 
 export interface DatabaseSettings {
@@ -434,8 +457,10 @@ export interface DatabaseSettings {
   defaultConnectionId?: string;
 }
 
-export type DatabaseProfileDraft = Omit<DatabaseConnectionProfile, 'id' | 'provider' | 'accessMode'> & {
+export type DatabaseProfileDraft = Omit<DatabaseConnectionProfile, 'id' | 'provider' | 'accessMode' | 'credentialProfileId'> & {
   id?: string;
+  /** Omit to preserve an existing link; explicit null detaches. New links require confirmed batch import. */
+  credentialProfileId?: string | null;
   accessMode?: DatabaseAccessMode;
   makeDefault?: boolean;
 };

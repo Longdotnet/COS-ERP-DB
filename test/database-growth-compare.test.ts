@@ -124,4 +124,34 @@ describe('database growth compare', () => {
     expect(comparison.schemaDeltas).toEqual([]);
     expect(comparison.limitations.join(' ')).toMatch(/column\/index drift is incomplete/i);
   });
+  it('does not misreport added/removed tables or attribution when one source is partial', () => {
+    const baseline = capture({ tables: [capture().tables[0]!], tablesTruncated: true });
+    const current = capture();
+    const comparison = compareDatabaseGrowthCaptures('old', baseline, 'new', current);
+    expect(comparison.tableDeltas).toEqual([]);
+    expect(comparison.summary.addedTableCount).toBeNull();
+    expect(comparison.summary.removedTableCount).toBeNull();
+    expect(comparison.summary.attributionPercent).toBeNull();
+    expect(comparison.summary.unattributedDataUsedDeltaMb).toBeNull();
+    const noAccess = compareDatabaseGrowthCaptures('old', current, 'new', capture({ tables: [], tablesTruncated: true }));
+    expect(noAccess.tableDeltas).toEqual([]);
+    expect(noAccess.summary.tableUsedDeltaMb).toBeNull();
+  });
+
+  it('reports null deltas for unavailable measures, not numeric zeros', () => {
+    const current = capture({ summary: { ...capture().summary, dataUsedMb: null, logUsedMb: null, logUsedPercent: null, tableCount: null } });
+    const comparison = compareDatabaseGrowthCaptures('old', capture(), 'new', current);
+    expect(comparison.summary.dataUsedDeltaMb).toBeNull();
+    expect(comparison.summary.logUsedDeltaMb).toBeNull();
+    expect(comparison.summary.tableCountDelta).toBeNull();
+    expect(comparison.summary.addedTableCount).toBeNull();
+  });
+
+  it('keeps index-only changes even when total used bytes and rows match', () => {
+    const baseline = capture();
+    const current = capture({ tables: baseline.tables.map(row => row.name === 'History' ? { ...row, dataMb: 680, indexMb: 70 } : row) });
+    const result = compareDatabaseGrowthCaptures('old', baseline, 'new', current);
+    expect(result.tableDeltas).toEqual([expect.objectContaining({ name: 'History', usedDeltaMb: 0, indexDeltaMb: 20, dataDeltaMb: -20 })]);
+  });
+
 });

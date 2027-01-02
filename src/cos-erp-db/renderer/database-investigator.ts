@@ -18,7 +18,7 @@ import type {
   DatabaseServerIncidentHistoryResult,
   DatabaseSourceTraceResult
 } from '../investigation/types.js';
-import { el, run, toast } from '../../renderer/dom.js';
+import { el, toast } from '../../renderer/dom.js';
 import { databaseLanguage, t } from './i18n.js';
 import './database-investigator.css';
 
@@ -42,6 +42,9 @@ let selectedConnection = '';
 let activeTab: InvestigatorTab = 'incident';
 let selectedColumn: DatabaseColumnMatch | null = null;
 let columnMatches: DatabaseColumnMatch[] = [];
+let columnSearchText = '';
+let columnSearchState: 'idle' | 'ok' | 'failed' = 'idle';
+let traceIssueNote = '';
 let columnProfile: DatabaseColumnProfileResult | null = null;
 let flowResult: DatabaseFieldConsumersResult | null = null;
 let performanceResult: DatabaseLivePerformanceResult | null = null;
@@ -59,12 +62,82 @@ let serverIncidentHistory: DatabaseServerIncidentHistoryResult | null = null;
 let serverIncidentHistoryAttempted = false;
 let serverIncidentHistoryError: string | null = null;
 let busy = false;
+let visible = true;
+let scopeGeneration = 0;
+let watchStatusRequest = 0;
+type Reply<T> = { ok: true; data: T } | { ok: false; error: string };
+type InvestigationRequest = {
+  readonly id: string;
+  readonly generation: number;
+  readonly connection: string;
+  readonly tab: InvestigatorTab;
+  readonly startedAt: number;
+  readonly stage: string;
+  readonly cancellable: boolean;
+};
+let activeRequest: InvestigationRequest | null = null;
+let progressTimer: ReturnType<typeof setInterval> | null = null;
+function scopeIsCurrent(generation: number, connection: string, tab: InvestigatorTab): boolean {
+  return visible && root?.isConnected === true && scopeGeneration === generation
+    && selectedConnection === connection && activeTab === tab;
+}
+function clearProgress(): void {
+  if (progressTimer !== null) clearInterval(progressTimer);
+  progressTimer = null;
+}
+function invalidateRequest(): void {
+  scopeGeneration++;
+  watchStatusRequest++;
+  const request = activeRequest;
+  activeRequest = null;
+  busy = false;
+  clearProgress();
+  if (request?.cancellable && api.cancelDatabaseInvestigation) {
+    void api.cancelDatabaseInvestigation(request.id).catch(() => { /* result stays discarded */ });
+  }
+}
+async function scopedRequest<T>(
+  stage: string,
+  operation: (requestId: string) => Promise<Reply<T>>,
+  cancellable = true
+): Promise<T | null | undefined> {
+  watchStatusRequest++;
+  const request: InvestigationRequest = Object.freeze({
+    id: window.crypto.randomUUID(),
+    generation: scopeGeneration, connection: selectedConnection, tab: activeTab,
+    startedAt: Date.now(), stage, cancellable
+  });
+  activeRequest = request;
+  busy = true;
+  renderBusy();
+  let reply: Reply<T>;
+  try {
+    reply = await operation(request.id);
+  } catch (error) {
+    reply = { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+  if (activeRequest !== request || !scopeIsCurrent(request.generation, request.connection, request.tab)) {
+    if (activeRequest === request) invalidateRequest();
+    return undefined;
+  }
+  activeRequest = null;
+  busy = false;
+  clearProgress();
+  if (!reply.ok) {
+    toast(t(reply.error));
+    return null;
+  }
+  return reply.data;
+}
 let performanceMode: PerformanceMode = 'live';
 let compareScope: CompareScope = 'all';
 let schemaBaselineConnection = '';
 let schemaCurrentConnection = '';
 
-const SOURCE_ROOT_KEY = 'cos.erp.database.sourceRoot';
+function sourceRootKey(): string {
+  const profile = settings?.settings.connections.find(item => item.id === selectedConnection);
+  return `cos.erp.database.sourceRoot:${JSON.stringify([selectedConnection, profile?.server, profile?.database, profile?.port, profile?.instanceName])}`;
+}
 
 function locale(): string {
   return databaseLanguage() === 'vi' ? 'vi-VN' : 'en-US';
@@ -202,8 +275,14 @@ function populateConnectionSelect(select: HTMLSelectElement, preferred = ''): vo
 }
 
 function resetConnectionScopedEvidence(): void {
+  schemaResult = null;
+  schemaBaselineConnection = '';
+  schemaCurrentConnection = '';
   selectedColumn = null;
   columnMatches = [];
+  columnSearchText = '';
+  columnSearchState = 'idle';
+  traceIssueNote = '';
   columnProfile = null;
   flowResult = null;
   performanceResult = null;
@@ -227,7 +306,7 @@ function renderTabs(): void {
     node.classList.toggle('is-active', node.dataset.investigatorTab === activeTab);
     node.setAttribute('aria-selected', String(node.dataset.investigatorTab === activeTab));
     const config = TABS.find(item => item.id === node.dataset.investigatorTab);
-    if (config) node.textContent = t(config.label);
+    if (config) node.textContent = config.id === 'column' ? traceLabel('Tìm nguồn của cột', 'Find field source') : t(config.label);
   }
   for (const node of root.querySelectorAll<HTMLElement>('[data-db-label]')) {
     const label = node.dataset.dbLabel;
@@ -237,6 +316,7 @@ function renderTabs(): void {
 }
 
 function selectTab(tab: InvestigatorTab): void {
+  if (activeTab !== tab) invalidateRequest();
   activeTab = tab;
   renderTabs();
   renderBody();
@@ -246,11 +326,13 @@ function selectTab(tab: InvestigatorTab): void {
 }
 
 function openPerformanceTool(mode: PerformanceMode): void {
+  if (performanceMode !== mode) invalidateRequest();
   performanceMode = mode;
   selectTab('performance');
 }
 
 function openCompareTool(scope: CompareScope): void {
+  if (compareScope !== scope) invalidateRequest();
   compareScope = scope;
   selectTab('schema');
 }
@@ -286,7 +368,7 @@ type IncidentSession = Partial<DatabaseLiveRequest> & Pick<DatabaseLiveRequest, 
 };
 
 type DatabaseServerHistoryApi = AppApi & {
-  readDatabaseServerIncidentHistory?: (id: string) => Promise<
+  readDatabaseServerIncidentHistory?: (id: string, requestId?: string) => Promise<
     { ok: true; data: DatabaseServerIncidentHistoryResult } | { ok: false; error: string }
   >;
 };
@@ -697,10 +779,8 @@ function renderIncident(): void {
 
 async function loadIncidentHistory(): Promise<void> {
   if (!selectedConnection || busy) return;
-  busy = true;
-  renderBusy();
-  const result = await run(api.readDatabaseIncidentHistory(selectedConnection));
-  busy = false;
+  const result = await scopedRequest(databaseLanguage() === 'vi' ? 'Ảnh chụp sự cố đã lưu' : 'Local incident snapshots', () => api.readDatabaseIncidentHistory(selectedConnection), false);
+  if (result === undefined) return;
   if (result) {
     incidentHistory = result;
     if (!result.snapshots.some(snapshot => snapshot.id === selectedIncidentSnapshotId)) {
@@ -712,17 +792,22 @@ async function loadIncidentHistory(): Promise<void> {
 }
 
 async function loadIncidentWatchStatus(): Promise<void> {
-  if (!selectedConnection) return;
+  if (!selectedConnection || !visible) return;
   const connection = selectedConnection;
-  const result = await run(api.readDatabaseIncidentWatchStatus(connection));
-  if (connection !== selectedConnection) return;
-  if (result) incidentWatchStatus = result;
-  if (activeTab === 'incident' && !busy) renderIncident();
+  const generation = scopeGeneration;
+  const sequence = ++watchStatusRequest;
+  try {
+    const reply = await api.readDatabaseIncidentWatchStatus(connection);
+    if (!scopeIsCurrent(generation, connection, 'incident') || sequence !== watchStatusRequest) return;
+    if (reply.ok) incidentWatchStatus = reply.data;
+    if (!busy) renderIncident();
+  } catch { /* status read must not overwrite current evidence or interrupt foreground requests */ }
 }
 
 async function startIncidentWatch(): Promise<void> {
-  if (!selectedConnection) return;
-  const result = await run(api.startDatabaseIncidentWatch(selectedConnection));
+  if (busy || !selectedConnection) return;
+  const result = await scopedRequest(databaseLanguage() === 'vi' ? 'Bật theo dõi sự cố' : 'Start incident watch', () => api.startDatabaseIncidentWatch(selectedConnection), false);
+  if (result === undefined) return;
   if (result) {
     incidentWatchStatus = result;
     toast(t('Incident Watch started.'));
@@ -731,8 +816,9 @@ async function startIncidentWatch(): Promise<void> {
 }
 
 async function stopIncidentWatch(): Promise<void> {
-  if (!selectedConnection) return;
-  const result = await run(api.stopDatabaseIncidentWatch(selectedConnection));
+  if (busy || !selectedConnection) return;
+  const result = await scopedRequest(databaseLanguage() === 'vi' ? 'Tắt theo dõi sự cố' : 'Stop incident watch', () => api.stopDatabaseIncidentWatch(selectedConnection), false);
+  if (result === undefined) return;
   if (result) {
     incidentWatchStatus = result;
     toast(t('Incident Watch stopped.'));
@@ -753,15 +839,13 @@ async function traceIncidentCause(session: IncidentSession): Promise<void> {
     toast(t('Choose an approved source code folder first.'));
     return;
   }
-  try { window.localStorage.setItem(SOURCE_ROOT_KEY, sourceRoot); } catch { /* optional preference */ }
-  busy = true;
-  renderBusy();
-  const result = await run(api.traceDatabaseIncidentCause({
+  try { window.localStorage.setItem(sourceRootKey(), sourceRoot); } catch { /* optional preference */ }
+  const result = await scopedRequest(databaseLanguage() === 'vi' ? 'Lần theo SQL và mã nguồn' : 'Trace SQL and source', requestId => api.traceDatabaseIncidentCause({
     connection: selectedConnection,
     sql,
     sourceRoot
-  }));
-  busy = false;
+  }, requestId));
+  if (result === undefined) return;
   if (result) {
     incidentCauseTraceResult = result;
     incidentCauseSessionId = session.sessionId;
@@ -772,29 +856,26 @@ async function traceIncidentCause(session: IncidentSession): Promise<void> {
 async function loadServerIncidentHistory(): Promise<void> {
   if (!selectedConnection || busy) return;
   const readServerHistory = (api as DatabaseServerHistoryApi).readDatabaseServerIncidentHistory;
-  serverIncidentHistoryAttempted = true;
   serverIncidentHistoryError = null;
   if (!readServerHistory) {
+    serverIncidentHistoryAttempted = true;
     serverIncidentHistory = null;
     serverIncidentHistoryError = t('Server history is unavailable in this build.');
     renderIncident();
     return;
   }
   serverIncidentHistory = null;
-  busy = true;
-  renderBusy();
-  const result = await run(readServerHistory(selectedConnection));
-  busy = false;
+  const result = await scopedRequest(databaseLanguage() === 'vi' ? 'Đọc lịch sử sự cố máy chủ' : 'Server incident history', requestId => readServerHistory(selectedConnection, requestId));
+  if (result === undefined) return;
+  serverIncidentHistoryAttempted = true;
   if (result) serverIncidentHistory = result;
   renderIncident();
 }
 
 async function captureIncident(): Promise<void> {
   if (!selectedConnection || busy) return;
-  busy = true;
-  renderBusy();
-  const result = await run(api.captureDatabaseIncident(selectedConnection));
-  busy = false;
+  const result = await scopedRequest(databaseLanguage() === 'vi' ? 'Chụp tình trạng sự cố' : 'Capture incident', requestId => api.captureDatabaseIncident(selectedConnection, requestId));
+  if (result === undefined) return;
   if (result) {
     incidentHistory = result;
     selectedIncidentSnapshotId = result.snapshots[0]?.id ?? '';
@@ -804,8 +885,9 @@ async function captureIncident(): Promise<void> {
 }
 
 async function removeIncident(snapshotId: string): Promise<void> {
-  if (!selectedConnection || !window.confirm(t('Delete this incident snapshot?'))) return;
-  const result = await run(api.deleteDatabaseIncident(selectedConnection, snapshotId));
+  if (busy || !selectedConnection || !window.confirm(t('Delete this incident snapshot?'))) return;
+  const result = await scopedRequest(databaseLanguage() === 'vi' ? 'Xóa ảnh chụp cục bộ' : 'Delete local snapshot', () => api.deleteDatabaseIncident(selectedConnection, snapshotId), false);
+  if (result === undefined) return;
   if (result) {
     incidentHistory = result;
     if (selectedIncidentSnapshotId === snapshotId) selectedIncidentSnapshotId = result.snapshots[0]?.id ?? '';
@@ -814,8 +896,9 @@ async function removeIncident(snapshotId: string): Promise<void> {
 }
 
 async function clearIncidentHistory(): Promise<void> {
-  if (!selectedConnection || !window.confirm(t('Clear all local incident snapshots for this connection?'))) return;
-  const result = await run(api.clearDatabaseIncidentHistory(selectedConnection));
+  if (busy || !selectedConnection || !window.confirm(t('Clear all local incident snapshots for this connection?'))) return;
+  const result = await scopedRequest(databaseLanguage() === 'vi' ? 'Xóa lịch sử cục bộ' : 'Clear local history', () => api.clearDatabaseIncidentHistory(selectedConnection), false);
+  if (result === undefined) return;
   if (result) {
     incidentHistory = result;
     selectedIncidentSnapshotId = '';
@@ -902,43 +985,80 @@ function sourceRootDetails(): HTMLDetailsElement {
   input.id = 'databaseInvestigatorSourceRoot';
   input.type = 'text';
   input.placeholder = t('Approved source folder path');
-  try { input.value = window.localStorage.getItem(SOURCE_ROOT_KEY) ?? ''; } catch { /* renderer may restrict storage */ }
+  try { input.value = window.localStorage.getItem(sourceRootKey()) ?? ''; } catch { /* renderer may restrict storage */ }
   input.addEventListener('change', () => {
-    try { window.localStorage.setItem(SOURCE_ROOT_KEY, input.value.trim()); } catch { /* keep current session usable */ }
+    try { window.localStorage.setItem(sourceRootKey(), input.value.trim()); } catch { /* keep current session usable */ }
   });
   wrap.append(input, el('small', '', () => t('Use a source folder already approved in COS, for example /src-net10-1.0.0.')));
   details.append(summary, wrap);
   return details;
 }
 
+function traceLabel(vi: string, en: string): string {
+  return databaseLanguage() === 'vi' ? vi : en;
+}
+
+function traceStep(number: number, title: string, detail: string): HTMLElement {
+  const section = el('section', 'database-investigator-trace-step');
+  section.append(el('h4', '', number + '. ' + title), el('p', '', detail));
+  return section;
+}
+
 function renderColumn(): void {
   if (!body) return;
-  body.replaceChildren(titlebar('Field & Flow', 'Find one ERP field, then choose the evidence you need instead of opening separate tools.'));
+  body.replaceChildren(titlebar(traceLabel('Tìm nguồn của cột', 'Find field source'),
+    traceLabel('Xác định hiện tượng, chọn đúng cột và thu thập bằng chứng trước khi sửa.', 'Identify the symptom, select the field and collect evidence before changing anything.')));
+  const note = document.createElement('textarea');
+  note.rows = 2;
+  note.maxLength = 500;
+  note.value = traceIssueNote;
+  note.placeholder = traceLabel('Ví dụ: Phiếu nhập mua dịch vụ, tiền thuế theo dòng không khớp tổng.', 'Example: purchase voucher, line VAT does not match total.');
+  note.setAttribute('aria-label', traceLabel('Hiện tượng đang gặp', 'Observed symptom'));
+  note.addEventListener('input', () => { traceIssueNote = note.value; });
+  const issue = el('div', 'database-investigator-trace-issue');
+  issue.append(el('strong', '', traceLabel('Bạn đang gặp lỗi gì? (không bắt buộc)', 'What went wrong? (optional)')),
+    note, el('small', '', traceLabel('Ghi chú chỉ giúp bạn theo dõi nhiệm vụ, không gửi đi truy vấn. Xác định tên cột trước khi kiểm tra.',
+      'This note stays in this view and is not queried. Identify the column before checking evidence.')));
+  body.append(issue);
+
+  const step1 = traceStep(1, traceLabel('Xác định cột cần kiểm tra', 'Identify the field'),
+    traceLabel('Tìm theo tên cột ERP, sau đó chọn đúng bảng và cột trong danh sách. Không suy ra nguyên nhân chỉ từ tên.',
+      'Search the ERP column name, then select the exact table and column. A name alone is not a cause.'));
   const searchRow = el('div', 'database-investigator-search');
   const search = document.createElement('input');
   search.id = 'databaseInvestigatorColumnSearch';
   search.type = 'search';
   search.placeholder = t('Search column name');
+  search.setAttribute('aria-label', traceLabel('Tên cột cần tìm', 'Column to find'));
+  search.value = columnSearchText;
   search.autocomplete = 'off';
   search.spellcheck = false;
+  search.addEventListener('input', () => { columnSearchText = search.value; });
   const submit = button('Search', () => void searchColumns(search.value), true);
   search.addEventListener('keydown', event => {
     if (event.key === 'Enter') { event.preventDefault(); void searchColumns(search.value); }
   });
   searchRow.append(search, submit);
-  body.append(searchRow);
+  step1.append(searchRow);
+  body.append(step1);
   if (!selectedConnection) {
-    body.append(stateMessage('Add a SQL Server connection first.'));
+    step1.append(stateMessage('Add a SQL Server connection first.'));
     return;
   }
   if (!columnMatches.length) {
-    body.append(stateMessage('Type a column name such as Ma_YeuCau or Ma_UvTd.'));
+    step1.append(columnSearchState === 'failed'
+      ? stateMessage(traceLabel('Chưa có kết quả đáng tin cậy. Kiểm tra kết nối/quyền đọc rồi thử lại.', 'No reliable result. Check connection or read permissions and retry.'), true)
+      : columnSearchState === 'ok'
+        ? stateMessage(traceLabel('Không tìm thấy cột phù hợp trong phạm vi đã kiểm tra.', 'No matching column found in the examined scope.'))
+        : stateMessage('Type a column name such as Ma_YeuCau or Ma_UvTd.'));
   } else {
     const list = el('div', 'database-column-results');
     for (const match of columnMatches) {
       const row = document.createElement('button');
+      const selected = selectedColumn?.objectId === match.objectId && selectedColumn.column === match.column;
       row.type = 'button';
-      row.className = `database-column-result${selectedColumn?.objectId === match.objectId && selectedColumn.column === match.column ? ' is-selected' : ''}`;
+      row.className = `database-column-result${selected ? ' is-selected' : ''}`;
+      row.setAttribute('aria-pressed', String(selected));
       row.append(el('strong', '', `${match.schema}.${match.table}.${match.column}`), el('code', '', match.type), columnFlags(match));
       row.addEventListener('click', () => {
         selectedColumn = match;
@@ -949,17 +1069,57 @@ function renderColumn(): void {
       });
       list.append(row);
     }
-    body.append(list);
+    step1.append(el('small', '', traceLabel(`Tìm thấy ${number(columnMatches.length)} ứng viên. Chọn đúng cột đang gặp lỗi.`, `${number(columnMatches.length)} candidates. Select the affected field.`)), list);
   }
-  if (selectedColumn) {
-    const actions = el('div', 'database-investigator-actions');
-    actions.append(actionMenu('Analyze', [
-      { label: 'Profile data', action: () => void profileColumn() },
-      { label: 'Find SQL consumers', action: () => void loadFlow() },
-      { label: 'Trace C#/WinForms', action: () => void traceSource() }
-    ]));
-    body.append(actions, sourceRootDetails());
+  const step2 = traceStep(2, traceLabel('Thu thập bằng chứng', 'Collect evidence'),
+    traceLabel('Chọn từng kiểm tra cần thiết. Không tự chạy truy vấn dữ liệu hay mã nguồn.',
+      'Choose the checks you need. No data or source check runs automatically.'));
+  body.append(step2);
+  if (!selectedColumn) {
+    step2.append(el('p', '', traceLabel('Chọn cột ở bước 1 để mở các kiểm tra.', 'Select a field in step 1 to unlock checks.')));
+    return;
   }
+  const actions = el('div', 'database-investigator-trace-actions');
+  const evidence = (
+    key: string, title: string, detail: string, action: () => void, done: boolean
+  ): HTMLElement => {
+    const item = el('div', 'database-investigator-trace-action');
+    const control = button(key, action);
+    control.dataset.dbLabel = key;
+    control.textContent = title;
+    item.append(control, el('small', '', detail), el('span', 'database-trace-check-state',
+      done ? traceLabel('Đã có kết quả', 'Result available') : traceLabel('Chưa kiểm tra', 'Not checked')));
+    return item;
+  };
+  actions.append(
+    evidence('Profile data', traceLabel('Kiểm tra dữ liệu mẫu', 'Profile sample data'),
+      traceLabel('Số dòng đã lấy mẫu, giá trị trống hoặc bất thường.', 'Sampled rows, empty values and profile statistics.'), () => void profileColumn(), !!columnProfile),
+    evidence('Find SQL consumers', traceLabel('Tìm nơi sử dụng trong SQL', 'Find SQL references'),
+      traceLabel('Procedure, view, function tham chiếu cột này.', 'Procedures, views and functions referring to this field.'), () => void loadFlow(), !!flowResult),
+    evidence('Trace C#/WinForms', traceLabel('Tìm trong mã nguồn C#/WinForms', 'Find C#/WinForms source'),
+      traceLabel('File và dòng code trong thư mục được bạn chọn.', 'Files and line references in your selected folder.'), () => void traceSource(), !!sourceTraceResult)
+  );
+  const sourceFolder = sourceRootDetails();
+  sourceFolder.open = true;
+  step2.append(el('strong', '', `${selectedColumn.schema}.${selectedColumn.table}.${selectedColumn.column}`),
+    actions, sourceFolder,
+    el('small', '', traceLabel('Thư mục mã nguồn lưu riêng theo kết nối. Bạn phải xác nhận đây là project phù hợp; công cụ không tự đoán project.',
+      'The source folder is scoped to this connection. Verify it is the correct project; the tool does not infer the project.')));
+
+  const step3 = traceStep(3, traceLabel('Kết luận từ bằng chứng', 'Review the evidence'),
+    traceLabel('Phân biệt phần đã thấy và phần chưa chứng minh.', 'Distinguish observed facts from unproven causes.'));
+  const observed = el('ul', 'database-trace-summary');
+  observed.append(el('li', '', traceLabel('Đã tìm thấy cột trong phạm vi metadata: ', 'Column found in metadata scope: ') + `${selectedColumn.schema}.${selectedColumn.table}.${selectedColumn.column}`));
+  if (columnProfile) observed.append(el('li', '', traceLabel(`Đã lấy mẫu ${number(columnProfile.sampledRows)} dòng; không phải kiểm tra toàn bộ dữ liệu.`,
+    `Profiled ${number(columnProfile.sampledRows)} rows; this is not a full data audit.`)));
+  if (flowResult) observed.append(el('li', '', traceLabel(`Tìm thấy ${number(flowResult.consumers.length)} tham chiếu SQL trong phạm vi quét; chưa chứng minh đã chạy.`,
+    `Found ${number(flowResult.consumers.length)} SQL references in the scanned scope; execution is unproven.`)));
+  if (sourceTraceResult) observed.append(el('li', '', traceLabel(`Tìm thấy ${number(sourceTraceResult.matches.length)} vị trí mã nguồn; chưa chứng minh nhánh code được thực thi.`,
+    `Found ${number(sourceTraceResult.matches.length)} source matches; the executed branch is unproven.`)));
+  step3.append(observed, el('p', 'database-trace-unresolved', traceLabel(
+    'Chưa xác nhận nguyên nhân lỗi lúc chạy. Đối chiếu phiên bản project với DB, tái hiện tình huống và kiểm tra giá trị hoặc phiên SQL liên quan trước khi sửa.',
+    'Runtime cause is not confirmed. Verify the project version against the database, reproduce the issue and inspect the relevant value or SQL session before changing anything.')));
+  body.append(step3);
   if (columnProfile) body.append(profilePanel(columnProfile));
   if (flowResult) body.append(flowPanel(flowResult));
   if (sourceTraceResult) body.append(sourceTracePanel(sourceTraceResult));
@@ -968,10 +1128,10 @@ function renderColumn(): void {
 async function searchColumns(value: string): Promise<void> {
   const search = value.trim();
   if (!selectedConnection || !search || busy) return;
-  busy = true;
-  renderBusy();
-  const result = await run(api.searchDatabaseColumns(selectedConnection, search));
-  busy = false;
+  columnSearchText = search;
+  const result = await scopedRequest(databaseLanguage() === 'vi' ? 'Tìm các cột phù hợp' : 'Find matching columns', requestId => api.searchDatabaseColumns(selectedConnection, search, requestId));
+  if (result === undefined) return;
+  columnSearchState = result ? 'ok' : 'failed';
   columnMatches = result?.matches ?? [];
   selectedColumn = null;
   columnProfile = null;
@@ -985,26 +1145,25 @@ async function searchColumns(value: string): Promise<void> {
 
 async function profileColumn(): Promise<void> {
   if (!selectedConnection || !selectedColumn || busy) return;
-  busy = true;
-  renderBusy();
-  const result = await run(api.profileDatabaseColumn({ connection: selectedConnection, objectId: selectedColumn.objectId, column: selectedColumn.column }));
-  busy = false;
+  const column = selectedColumn;
+  const result = await scopedRequest(databaseLanguage() === 'vi' ? 'Kiểm tra cột đã chọn' : 'Profile selected column', requestId => api.profileDatabaseColumn({ connection: selectedConnection, objectId: column.objectId, column: column.column }, requestId));
+  if (result === undefined) return;
   if (result) columnProfile = result;
   renderColumn();
 }
 
 async function loadFlow(): Promise<void> {
   if (!selectedConnection || !selectedColumn || busy) return;
-  busy = true;
-  renderBusy();
-  const result = await run(api.readDatabaseFieldConsumers({ connection: selectedConnection, objectId: selectedColumn.objectId, column: selectedColumn.column }));
-  busy = false;
+  const column = selectedColumn;
+  const result = await scopedRequest(databaseLanguage() === 'vi' ? 'Tìm nơi đọc/cập nhật SQL' : 'Find SQL consumers', requestId => api.readDatabaseFieldConsumers({ connection: selectedConnection, objectId: column.objectId, column: column.column }, requestId));
+  if (result === undefined) return;
   if (result) flowResult = result;
   renderColumn();
 }
 
 async function traceSource(): Promise<void> {
   if (!selectedConnection || !selectedColumn || busy) return;
+  const column = selectedColumn;
   const input = document.getElementById('databaseInvestigatorSourceRoot') as HTMLInputElement | null;
   const sourceRoot = input?.value.trim() ?? '';
   if (!sourceRoot) {
@@ -1014,25 +1173,23 @@ async function traceSource(): Promise<void> {
     toast(t('Choose an approved source code folder first.'));
     return;
   }
-  try { window.localStorage.setItem(SOURCE_ROOT_KEY, sourceRoot); } catch { /* optional preference */ }
-  busy = true;
-  renderBusy();
-  const result = await run(api.traceDatabaseSource({
+  try { window.localStorage.setItem(sourceRootKey(), sourceRoot); } catch { /* optional preference */ }
+  const result = await scopedRequest(databaseLanguage() === 'vi' ? 'Lần theo mã nguồn' : 'Trace source code', requestId => api.traceDatabaseSource({
     connection: selectedConnection,
-    objectId: selectedColumn.objectId,
-    column: selectedColumn.column,
+    objectId: column.objectId,
+    column: column.column,
     sourceRoot
-  }));
-  busy = false;
+  }, requestId));
+  if (result === undefined) return;
   if (result) sourceTraceResult = result;
   renderColumn();
 }
 
 function performanceToolMenu(): HTMLDetailsElement {
   return actionMenu('Performance tool', [
-    { label: 'Live now', active: performanceMode === 'live', action: () => { performanceMode = 'live'; renderPerformance(); } },
-    { label: 'Query Store history', active: performanceMode === 'query-store', action: () => { performanceMode = 'query-store'; renderPerformance(); } },
-    { label: 'Deadlock history', active: performanceMode === 'deadlocks', action: () => { performanceMode = 'deadlocks'; renderPerformance(); } }
+    { label: 'Live now', active: performanceMode === 'live', action: () => openPerformanceTool('live') },
+    { label: 'Query Store history', active: performanceMode === 'query-store', action: () => openPerformanceTool('query-store') },
+    { label: 'Deadlock history', active: performanceMode === 'deadlocks', action: () => openPerformanceTool('deadlocks') }
   ]);
 }
 
@@ -1115,12 +1272,16 @@ function renderPerformance(): void {
   }
   const grid = el('div', 'database-investigator-grid');
   grid.append(
-    metric('Requests', number(performanceResult.requests.length)),
+    metric('Requests', number(performanceResult.activeRequestCount)),
     metric('Blocked', number(performanceResult.blockedRequestCount), performanceResult.blockedRequestCount ? 'is-bad' : ''),
     metric('Root blockers', performanceResult.rootBlockerSessionIds.length ? performanceResult.rootBlockerSessionIds.join(', ') : '—', performanceResult.rootBlockerSessionIds.length ? 'is-bad' : ''),
     metric('Duration', durationMs(performanceResult.elapsedMs))
   );
   body.append(grid);
+  const captureContext = databaseLanguage() === 'vi'
+    ? `Thời điểm: ${dateTime(performanceResult.capturedAt)} · Hiển thị ${number(performanceResult.requests.length)}/${number(performanceResult.activeRequestCount)} yêu cầu trong phạm vi đã kiểm tra`
+    : `Captured: ${dateTime(performanceResult.capturedAt)} · Showing ${number(performanceResult.requests.length)}/${number(performanceResult.activeRequestCount)} requests in the examined scope`;
+  body.append(el('p', 'database-investigator-capture-context', captureContext));
   if (performanceResult.requests.length) {
     body.append(table(['Session', 'Status', 'Duration', 'Wait', 'Reads', 'Writes', 'SQL'], performanceResult.requests.map(request => {
       const sql = el('span', 'is-sql', request.sql ?? '—');
@@ -1154,10 +1315,8 @@ function renderPerformance(): void {
 
 async function loadPerformance(): Promise<void> {
   if (!selectedConnection || busy) return;
-  busy = true;
-  renderBusy();
-  const result = await run(api.readDatabaseLivePerformance(selectedConnection));
-  busy = false;
+  const result = await scopedRequest(databaseLanguage() === 'vi' ? 'Đọc tình trạng hiện tại' : 'Read live performance', requestId => api.readDatabaseLivePerformance(selectedConnection, requestId));
+  if (result === undefined) return;
   if (result) performanceResult = result;
   renderPerformance();
 }
@@ -1168,18 +1327,16 @@ async function loadQueryStore(): Promise<void> {
   const sortNode = document.getElementById('databaseInvestigatorQueryStoreSort') as HTMLSelectElement | null;
   const hours = Number(hoursNode?.value ?? 24) as 1 | 6 | 24 | 168;
   const sort = (sortNode?.value ?? 'duration') as 'duration' | 'cpu' | 'reads' | 'executions';
-  busy = true; renderBusy();
-  const result = await run(api.readDatabaseQueryStore({ connection: selectedConnection, hours, sort }));
-  busy = false;
+  const result = await scopedRequest(databaseLanguage() === 'vi' ? 'Đọc lịch sử Query Store' : 'Read Query Store history', requestId => api.readDatabaseQueryStore({ connection: selectedConnection, hours, sort }, requestId));
+  if (result === undefined) return;
   if (result) queryStoreResult = result;
   renderPerformance();
 }
 
 async function loadDeadlocks(): Promise<void> {
   if (!selectedConnection || busy) return;
-  busy = true; renderBusy();
-  const result = await run(api.readDatabaseDeadlocks(selectedConnection));
-  busy = false;
+  const result = await scopedRequest(databaseLanguage() === 'vi' ? 'Đọc lịch sử khóa chéo' : 'Read deadlock history', requestId => api.readDatabaseDeadlocks(selectedConnection, requestId));
+  if (result === undefined) return;
   if (result) deadlockResult = result;
   renderPerformance();
 }
@@ -1213,9 +1370,9 @@ function schemaControls(): HTMLElement {
 
 function compareScopeMenu(): HTMLDetailsElement {
   return actionMenu('Show differences', [
-    { label: 'All differences', active: compareScope === 'all', action: () => { compareScope = 'all'; renderSchema(); } },
-    { label: 'Table & index structure', active: compareScope === 'structure', action: () => { compareScope = 'structure'; renderSchema(); } },
-    { label: 'Procedure & view code', active: compareScope === 'sql-code', action: () => { compareScope = 'sql-code'; renderSchema(); } }
+    { label: 'All differences', active: compareScope === 'all', action: () => openCompareTool('all') },
+    { label: 'Table & index structure', active: compareScope === 'structure', action: () => openCompareTool('structure') },
+    { label: 'Procedure & view code', active: compareScope === 'sql-code', action: () => openCompareTool('sql-code') }
   ]);
 }
 
@@ -1320,10 +1477,8 @@ async function compareSchema(): Promise<void> {
   }
   schemaBaselineConnection = baseline.value;
   schemaCurrentConnection = current.value;
-  busy = true;
-  renderBusy();
-  const result = await run(api.compareDatabaseSchemas({ baselineConnection: baseline.value, currentConnection: current.value }));
-  busy = false;
+  const result = await scopedRequest(databaseLanguage() === 'vi' ? 'So sánh cấu trúc cơ sở dữ liệu' : 'Compare database schemas', requestId => api.compareDatabaseSchemas({ baselineConnection: baseline.value, currentConnection: current.value }, requestId));
+  if (result === undefined) return;
   if (result) schemaResult = result;
   renderSchema();
 }
@@ -1370,21 +1525,48 @@ function renderJobs(): void {
 
 async function loadJobs(): Promise<void> {
   if (!selectedConnection || busy) return;
-  busy = true;
-  renderBusy();
-  const result = await run(api.readDatabaseJobs(selectedConnection));
-  busy = false;
+  const result = await scopedRequest(databaseLanguage() === 'vi' ? 'Đọc công việc SQL Agent' : 'Read SQL Agent jobs', requestId => api.readDatabaseJobs(selectedConnection, requestId));
+  if (result === undefined) return;
   if (result) jobsResult = result;
   renderJobs();
 }
 
 function renderBusy(): void {
-  if (!body) return;
-  body.replaceChildren(stateMessage('Working…'));
+  if (!body || !activeRequest) return;
+  clearProgress();
+  const request = activeRequest;
+  const status = el('div', 'database-investigator-progress');
+  const label = el('strong', '', request.stage);
+  const elapsed = el('span');
+  elapsed.setAttribute('role', 'timer');
+  const update = () => {
+    elapsed.textContent = (databaseLanguage() === 'vi' ? 'Đã chạy ' : 'Elapsed ') + durationMs(Date.now() - request.startedAt);
+  };
+  const hint = el('p', '', databaseLanguage() === 'vi'
+    ? 'Đang chờ kết quả kiểm tra. Chuyển cơ sở dữ liệu hoặc công cụ sẽ bỏ qua kết quả này.'
+    : 'Waiting for evidence. Switching databases or tools discards this result.');
+  const stop = button(request.cancellable
+    ? (databaseLanguage() === 'vi' ? 'Dừng' : 'Stop')
+    : (databaseLanguage() === 'vi' ? 'Dừng chờ' : 'Stop waiting'), () => {
+    invalidateRequest();
+    renderBody();
+    toast(databaseLanguage() === 'vi' ? 'Đã dừng chờ. Kết quả cũ sẽ không được hiển thị.' : 'Stopped waiting. Late results will not be displayed.');
+  });
+  status.setAttribute('role', 'status');
+  status.append(label, elapsed, hint, stop);
+  body.replaceChildren(status);
+  update();
+  progressTimer = setInterval(() => {
+    if (activeRequest !== request || !root?.isConnected) {
+      if (activeRequest === request) invalidateRequest();
+      return;
+    }
+    update();
+  }, 250);
 }
 
 function renderBody(): void {
-  if (!body) return;
+  if (!body || !visible) return;
   if (busy) { renderBusy(); return; }
   if (activeTab === 'incident') renderIncident();
   else if (activeTab === 'column') renderColumn();
@@ -1416,10 +1598,8 @@ function build(mount: HTMLElement): void {
   connection.setAttribute('aria-label', t('Investigation connection'));
   connection.addEventListener('change', () => {
     if (connection.value === selectedConnection) return;
-    selectedConnection = connection.value;
-    resetConnectionScopedEvidence();
-    renderBody();
-    if (activeTab === 'incident' && selectedConnection) void loadIncidentWatchStatus();
+    setDatabaseInvestigatorConnection(connection.value);
+    window.dispatchEvent(new window.CustomEvent('cos:database-scope-changed', { detail: { connection: selectedConnection, source: 'investigator' } }));
   });
   head.append(copy, connection);
 
@@ -1447,8 +1627,35 @@ function build(mount: HTMLElement): void {
   renderBody();
 }
 
+export function setDatabaseInvestigatorConnection(id: string): void {
+  if (id === selectedConnection || !settings?.settings.connections.some(profile => profile.id === id)) return;
+  invalidateRequest();
+  selectedConnection = id;
+  resetConnectionScopedEvidence();
+  paintConnection();
+  renderBody();
+  if (activeTab === 'incident' && visible) void loadIncidentWatchStatus();
+}
+
+export function setDatabaseInvestigatorVisible(next: boolean): void {
+  if (visible === next) return;
+  invalidateRequest();
+  visible = next;
+  if (visible) {
+    renderBody();
+    if (activeTab === 'incident' && selectedConnection) void loadIncidentWatchStatus();
+  }
+}
+
+export function openDatabaseInvestigatorTool(tool: 'incident' | 'column' | 'live' | 'query-store' | 'deadlocks' | 'structure' | 'sql-code' | 'jobs'): void {
+  if (tool === 'live' || tool === 'query-store' || tool === 'deadlocks') openPerformanceTool(tool);
+  else if (tool === 'structure' || tool === 'sql-code') openCompareTool(tool);
+  else selectTab(tool);
+}
+
 export function initDatabaseInvestigator(mount: HTMLElement): void {
-  if (root) return;
+  if (root?.isConnected) return;
+  invalidateRequest();
   build(mount);
   window.addEventListener('cos:database-language-changed', () => {
     renderTabs();
@@ -1458,15 +1665,22 @@ export function initDatabaseInvestigator(mount: HTMLElement): void {
 }
 
 export function setDatabaseInvestigatorState(next: DatabaseSettingsState): void {
+  const priorProfile = settings?.settings.connections.find(profile => profile.id === selectedConnection);
   settings = next;
   const profiles = next.settings.connections;
-  if (!profiles.some(profile => profile.id === selectedConnection)) {
+  const nextProfile = profiles.find(profile => profile.id === selectedConnection);
+  if (priorProfile && JSON.stringify(priorProfile) !== JSON.stringify(nextProfile)) {
+    invalidateRequest();
+    resetConnectionScopedEvidence();
+  }
+  if (!nextProfile) {
+    invalidateRequest();
     selectedConnection = next.settings.defaultConnectionId ?? profiles[0]?.id ?? '';
     resetConnectionScopedEvidence();
   }
   paintConnection();
   renderBody();
-  if (activeTab === 'incident' && selectedConnection && incidentWatchStatus?.connection !== selectedConnection) {
+  if (visible && activeTab === 'incident' && selectedConnection && incidentWatchStatus?.connection !== selectedConnection) {
     void loadIncidentWatchStatus();
   }
 }

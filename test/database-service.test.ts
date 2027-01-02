@@ -159,7 +159,7 @@ describe('database service', () => {
     expect(deps.resolve).toHaveBeenCalledWith('linkq-test');
     expect(deps.query).toHaveBeenCalledWith(profile.connection, 'SELECT TOP 10 * FROM dbo.L00ZONES', {
       maxRows: MAX_DATABASE_ROWS,
-      maxBytes: 1_000_000
+      maxBytes: 1_000_000, signal: expect.any(AbortSignal)
     });
     expect(deps.test).not.toHaveBeenCalled();
     expect(result).toEqual({
@@ -180,7 +180,7 @@ describe('database service', () => {
     const result = await executeDatabaseAction({ action: 'test' }, deps);
 
     expect(deps.resolve).toHaveBeenCalledWith(undefined);
-    expect(deps.test).toHaveBeenCalledWith(profile.connection);
+    expect(deps.test).toHaveBeenCalledWith(profile.connection, {signal:expect.any(AbortSignal)});
     expect(deps.query).not.toHaveBeenCalled();
     expect(result).toEqual({
       action: 'test', connection: 'linkq-test', database: 'L80LINKQ.TEST', ok: true, elapsedMs: 7
@@ -199,7 +199,7 @@ describe('database service', () => {
     const input = { action: 'search_objects' as const, connection: 'linkq-test', search: 'L00', types: ['table' as const], limit: 25 };
     const result = await executeDatabaseAction(input, deps);
 
-    expect(deps.searchObjects).toHaveBeenCalledWith(profile.connection, input, {});
+    expect(deps.searchObjects).toHaveBeenCalledWith(profile.connection, input, {signal:expect.any(AbortSignal)});
     expect(deps.query).not.toHaveBeenCalled();
     expect(result).toMatchObject({
       action: 'search_objects', connection: 'linkq-test', database: 'L80LINKQ.TEST', hasMore: true, nextCursor: 'next-page'
@@ -211,7 +211,7 @@ describe('database service', () => {
 
     const result = await executeDatabaseAction({ action: 'growth_diagnostics', connection: 'linkq-test' }, deps);
 
-    expect(deps.growthDiagnostics).toHaveBeenCalledWith(profile.connection, {});
+    expect(deps.growthDiagnostics).toHaveBeenCalledWith(profile.connection, {signal:expect.any(AbortSignal)});
     expect(deps.query).not.toHaveBeenCalled();
     expect(result).toMatchObject({
       action: 'growth_diagnostics',

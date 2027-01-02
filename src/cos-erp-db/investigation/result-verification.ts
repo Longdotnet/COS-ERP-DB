@@ -28,6 +28,7 @@ export async function compareQueryResults(input: z.infer<typeof resultCompareSch
     signal?.throwIfAborted();
     const r = await execute({ action: 'query', ...request }, { signal });
     if (r.action !== 'query') throw new Error('Unexpected comparison response');
+    if(r.connection.trim().toLowerCase()!==request.connection.trim().toLowerCase())throw new Error('Database identity changed during comparison.');
     return r;
   };
   const a = await read(input.baseline);
@@ -62,7 +63,7 @@ export async function compareQueryResults(input: z.infer<typeof resultCompareSch
 }
 
 export const objectVerificationSchema = z.object({
-  connection, object: z.string().trim().min(1).max(257).regex(/^[\p{L}\p{N}_$#]+\.[\p{L}\p{N}_$#]+$/u),
+  connection, object: z.string().trim().min(1).max(257).refine(value => /^[\p{L}\p{N}_$#]+\.[\p{L}\p{N}_$#]+$/u.test(value), "Use a schema-qualified SQL object name."),
   expectedSha256: z.string().regex(/^[a-f0-9]{64}$/i).optional()
 }).strict();
 
@@ -72,6 +73,7 @@ export async function verifyDeployedObject(input: z.infer<typeof objectVerificat
   const result = await execute({ action: 'query', connection: input.connection,
     sql: `SELECT o.object_id AS ObjectId,s.name AS [Schema],o.name AS Name,o.type_desc AS Type,o.modify_date AS ModifiedAt FROM sys.objects o JOIN sys.schemas s ON s.schema_id=o.schema_id WHERE s.name=${literal(schema!)} AND o.name=${literal(name!)}` },{ signal });
   if(result.action !== 'query') throw new Error('Unexpected SQL object response');
+  if(result.connection.trim().toLowerCase()!==input.connection.trim().toLowerCase())throw new Error('Database identity changed during verification.');
   const observed = result.rows[0];
   const id = observed?.ObjectId;
   const identity = { connection: result.connection, database: result.database, object: input.object, capturedAt: new Date().toISOString() };

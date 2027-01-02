@@ -2,7 +2,7 @@ import { z } from 'zod';
 import type { DatabaseActionInput, DatabaseActionOutput, DatabaseObjectDetailsOutput } from '../../main/database/service.js';
 
 type Execute = (input: DatabaseActionInput, options?: { signal?: AbortSignal }) => Promise<DatabaseActionOutput>;
-const sqlName = z.string().trim().min(3).max(257).regex(/^[\p{L}\p{N}_$#]+\.[\p{L}\p{N}_$#]+$/u);
+const sqlName = z.string().trim().min(3).max(257).refine(value => /^[\p{L}\p{N}_$#]+\.[\p{L}\p{N}_$#]+$/u.test(value), "Use a schema-qualified SQL object name.");
 const connection = z.string().trim().min(1).max(64);
 export const migrationPreflightSchema = z.object({
   sourceConnection: connection, targetConnection: connection,
@@ -29,6 +29,7 @@ export async function migrationPreflight(input:z.infer<typeof migrationPreflight
       LEFT JOIN sys.partitions p ON p.object_id=t.object_id AND p.index_id IN (0,1)
       WHERE ${condition} GROUP BY t.object_id,s.name,t.name ORDER BY s.name,t.name`},{signal});
     if(r.action!=='query') throw new Error('Unexpected migration catalog response');
+    if(r.connection.trim().toLowerCase()!==connection.trim().toLowerCase()) throw new Error('Database identity changed during migration preflight.');
     return r;
   }
   const source=await queryCatalog(input.sourceConnection,input.tables.map(t=>t.source));

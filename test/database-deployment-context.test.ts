@@ -27,8 +27,30 @@ it('does not report a healthy gate when all health evidence is unavailable', asy
   });
 
   expect(result.status).toBe('attention');
-  expect(result.checks).toHaveLength(6);
+  expect(result.checks).toHaveLength(8);
   expect(result.checks.every(check => check.status === 'unavailable')).toBe(true);
+});
+
+it('does not show readable allocated files as healthy log or data when usage DMVs are unavailable', async () => {
+  vi.resetModules();
+  const unavailable = vi.fn(async () => { throw new Error('fixture unavailable'); });
+  vi.doMock('../src/main/database/growth-diagnostics.js', () => ({
+    GROWTH_DATA_CRITICAL_PERCENT: 95, GROWTH_DATA_WARNING_PERCENT: 90,
+    GROWTH_LOG_CRITICAL_PERCENT: 90, GROWTH_LOG_WARNING_PERCENT: 75,
+    readSqlServerGrowthDiagnostics: async () => ({
+      summary: { totalMb: 1000, dataMb: 800, logMb: 200, dataUsedMb: null, logUsedPercent: null, tableCount: null },
+      log: { available: false, stateAvailable: false, recoveryModel: 'UNKNOWN', reuseWait: 'UNKNOWN' },
+      findings: [], limitations: [], tableStorageAvailable: false, largestTables: []
+    })
+  }));
+  vi.doMock('../src/cos-erp-db/investigation/sqlserver-investigator.js', () => ({
+    readSqlServerDeadlocks: unavailable, readSqlServerDiagnosticHistory: unavailable, readSqlServerJobs: unavailable,
+    readSqlServerLivePerformance: unavailable, readSqlServerQueryStore: unavailable
+  }));
+  const { readDatabaseHealthGate } = await import('../src/cos-erp-db/investigation/health-gate.js');
+  const result = await readDatabaseHealthGate('fixture', { server: 'fixture', database: 'ERP', authentication: { type: 'sql', user: 'u', password: 'p' } });
+  expect(result.checks.filter(c => c.id.startsWith('storage-')).every(c => c.status === 'unavailable')).toBe(true);
+  expect(result.status).toBe('attention');
 });
 
 it('includes database configuration in the exact deployment fingerprint', async () => {

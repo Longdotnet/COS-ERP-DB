@@ -11,6 +11,9 @@ export interface ResolvedSqlServerProfile {
 }
 
 function chooseProfile(settings: Awaited<ReturnType<typeof readDatabaseSettings>>, requested: string | undefined): DatabaseConnectionProfile {
+  if (requested !== undefined && !requested.trim()) {
+    throw new Error('DATABASE_CONNECTION_REQUIRED: choose one configured database connection');
+  }
   const wanted = requested?.trim() || settings.defaultConnectionId?.trim();
   if (wanted) {
     const found = settings.connections.find(profile => profile.id.toLowerCase() === wanted.toLowerCase());
@@ -27,6 +30,16 @@ function chooseProfile(settings: Awaited<ReturnType<typeof readDatabaseSettings>
 /** Resolve model-visible profile identity to main-process-only credentials. */
 export async function resolveSqlServerProfile(requested?: string): Promise<ResolvedSqlServerProfile> {
   const profile = chooseProfile(await readDatabaseSettings(), requested);
+  if (profile.authentication.type === 'ssms') {
+    if (profile.accessMode !== 'read-only' || profile.credentialProfileId) throw new Error('DATABASE_REGISTRATION_CHANGED: native SSMS profile must be read-only.');
+    return { id:profile.id,name:profile.name,accessMode:'read-only',connection:{
+      server:profile.server,database:profile.database,
+      ...(profile.port===undefined?{}:{port:profile.port}),
+      ...(profile.instanceName?{instanceName:profile.instanceName}:{}),
+      encrypt:profile.encrypt,trustServerCertificate:profile.trustServerCertificate,
+      authentication:{type:'ssms',reference:profile.authentication.reference,database:profile.database}
+    }};
+  }
   const password = await getDatabasePassword(profile);
   if (password === null) {
     throw new Error(`DATABASE_CREDENTIAL_MISSING: connection "${profile.id}" has no stored password`);

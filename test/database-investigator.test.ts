@@ -340,7 +340,7 @@ describe('database investigator SQL Server checks', () => {
       expect(traced.matches).toEqual(expect.arrayContaining([
         expect.objectContaining({ kind: 'winforms-binding', line: 1, matchedTerm: 'Ma_UvTd', confidence: 'high' }),
         expect.objectContaining({ kind: 'sql-call', line: 2, matchedTerm: 'Sp_LoadUngVien', confidence: 'high' }),
-        expect.objectContaining({ kind: 'table-reference', line: 3, matchedTerm: 'L09TDDMUNGVIEN' })
+        expect.objectContaining({ kind: 'source-text-reference', line: 3, matchedTerm: 'L09TDDMUNGVIEN', confidence: 'low' })
       ]));
       expect(await scanSourceTraceRoot(root, '/src-net10-1.0.0', {
         field: 'Ma_UvTd', table: 'L09TDDMUNGVIEN', consumers: ['Sp_LoadUngVien']
@@ -361,6 +361,52 @@ describe('database investigator SQL Server checks', () => {
       expect(concurrent.matches).toHaveLength(300);
       expect(concurrent.searchedFiles).toBe(12);
       expect(concurrent.truncated).toBe(true);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it('distinguishes exact source symbols from comments, ambiguous literals and substrings', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'cos-db-trace-symbol-'));
+    try {
+      await writeFile(path.join(root, 'z.sql'), 'EXEC dbo.sp_Copy_Data;');
+      await writeFile(path.join(root, 'a.cs'), [
+        '// command.CommandText = "sp_Copy_Data";',
+        'command.CommandText = "sp_Copy_Data_Old";',
+        'var caption = "sp_Copy_Data";',
+        'command.CommandText = "sp_Copy_Data";',
+        '/* multiline comment',
+        'command.CommandText = "sp_Copy_Data";',
+        '*/',
+        'var password = "synthetic-only"; // sp_Copy_Data'
+      ].join('\n'));
+      const terms = { field: '', table: '', consumers: ['sp_Copy_Data'] };
+      const result = await scanSourceTraceRoot(root, '/fixture', terms);
+      expect(result.matches.map(x => [x.path, x.line, x.kind, x.confidence])).toEqual([
+        ['/fixture/a.cs', 1, 'source-text-reference', 'low'],
+        ['/fixture/a.cs', 3, 'source-text-reference', 'low'],
+        ['/fixture/a.cs', 4, 'sql-call', 'high'],
+        ['/fixture/a.cs', 6, 'source-text-reference', 'low'],
+        ['/fixture/a.cs', 8, 'source-text-reference', 'low'],
+        ['/fixture/z.sql', 1, 'sql-call', 'high']
+      ]);
+      expect(result.matches.every(x => /^[a-f0-9]{64}$/.test(x.sourceHash ?? ''))).toBe(true);
+      expect(JSON.stringify(result)).not.toContain('synthetic-only');
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it('honors external source cancellation and returns a bounded partial result on its own deadline', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'cos-db-trace-deadline-'));
+    try {
+      await Promise.all(Array.from({ length: 24 }, (_, i) => writeFile(path.join(root, `${i}.cs`), 'x'.repeat(900000))));
+      const terms = { field: 'Absent', table: '', consumers: [] };
+      const controller = new AbortController();
+      controller.abort(new Error('fixture cancellation'));
+      await expect(scanSourceTraceRoot(root, '/fixture', terms, { signal: controller.signal })).rejects.toThrow('fixture cancellation');
+      const partial = await scanSourceTraceRoot(root, '/fixture', terms, { deadlineMs: 1 });
+      expect(partial.truncated).toBe(true);
+      expect(partial.limitations.join(' ')).toContain('deadline');
+      const active = new AbortController();
+      setTimeout(() => active.abort(new Error('fixture running cancellation')), 1);
+      await expect(scanSourceTraceRoot(root, '/fixture', terms, { signal: active.signal, batchSize: 1 })).rejects.toThrow('fixture running cancellation');
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 });

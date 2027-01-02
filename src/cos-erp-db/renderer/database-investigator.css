@@ -284,3 +284,21 @@
   .database-code-diff-versions { grid-template-columns: minmax(0, 1fr); }
   .database-code-diff-version + .database-code-diff-version { border-top: 1px solid var(--line); border-left: 0; }
 }
+
+.database-investigator-progress { display: grid; gap: 12px; max-width: 640px; padding: 24px; border: 1px solid var(--line); border-radius: 12px; background: var(--sunk); }
+.database-investigator-progress strong { font-size: 16px; color: var(--ink); }
+.database-investigator-progress [role=timer], .database-investigator-progress p { margin: 0; color: var(--soft); }
+.database-investigator-progress .btn { justify-self: start; min-height: 36px; }
+
+.database-investigator-trace-issue, .database-investigator-trace-step { display: grid; gap: 9px; padding: 14px; margin: 0 0 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); }
+.database-investigator-trace-issue textarea { width: 100%; resize: vertical; min-height: 54px; padding: 9px; font: inherit; }
+.database-investigator-trace-issue small, .database-investigator-trace-step small, .database-investigator-trace-step p { margin: 0; color: var(--soft); line-height: 1.45; }
+.database-investigator-trace-step h4 { margin: 0; font-size: 14px; color: var(--ink); }
+.database-investigator-trace-step .database-column-results { margin: 0; }
+.database-investigator-trace-actions { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 8px; }
+.database-investigator-trace-action { display: grid; align-content: start; gap: 7px; min-width: 0; padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--sunk); }
+.database-investigator-trace-action .btn { min-height: 34px; text-align: left; white-space: normal; }
+.database-trace-check-state { color: var(--soft); font-size: 11px; font-weight: 600; }
+.database-trace-summary { margin: 0; padding-left: 20px; line-height: 1.6; }
+.database-investigator-trace-step .database-trace-unresolved { padding: 10px; border-left: 3px solid #b7791f; background: color-mix(in srgb,#b7791f 8%,var(--card)); }
+@media(max-width:800px) { .database-investigator-trace-actions { grid-template-columns: 1fr; } }
